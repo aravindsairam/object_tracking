@@ -33,6 +33,7 @@ struct TilingCfg {
     int   tile       = 640;    // tile size (px); match detector input_size
     float overlap    = 0.2f;   // fractional overlap between adjacent tiles
     bool  full_frame = true;   // also run one whole-frame pass (catches large objects)
+    std::string merge = "ios"; // ios | seam — cross-tile duplicate merge (see TiledDetector)
 };
 
 // Multi-object tracker selection and association tuning. The detector feeds the

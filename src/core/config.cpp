@@ -66,8 +66,8 @@ Config load_config(const std::string& yaml_path) {
                        {"family", "model_path", "backend", "device", "precision", "int8_calib",
                         "input_size", "input_u8", "b1_session", "conf", "nms_iou", "class_map"},
                        yaml_path);
-    require_known_keys(root["tiling"], "tiling", {"enabled", "tile", "overlap", "full_frame"},
-                       yaml_path);
+    require_known_keys(root["tiling"], "tiling",
+                       {"enabled", "tile", "overlap", "full_frame", "merge"}, yaml_path);
     require_known_keys(root["tracker"], "tracker",
                        {"type", "track_thresh", "match_thresh", "track_buffer", "min_conf",
                         "iou_threshold", "asso_func", "buffer_ratio", "new_track_thresh",
@@ -114,6 +114,11 @@ Config load_config(const std::string& yaml_path) {
     cfg.tiling.tile       = get_or<int>(t, "tile", cfg.tiling.tile);
     cfg.tiling.overlap    = get_or<float>(t, "overlap", cfg.tiling.overlap);
     cfg.tiling.full_frame = get_or<bool>(t, "full_frame", cfg.tiling.full_frame);
+    cfg.tiling.merge      = get_or<std::string>(t, "merge", cfg.tiling.merge);
+    if (cfg.tiling.merge != "ios" && cfg.tiling.merge != "seam") {
+        throw std::runtime_error("load_config: tiling.merge must be 'ios' or 'seam', got '" +
+                                 cfg.tiling.merge + "'");
+    }
 
     const YAML::Node tr = root["tracker"];
     cfg.tracker.type             = get_or<std::string>(tr, "type", cfg.tracker.type);
