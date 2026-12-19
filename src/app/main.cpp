@@ -171,14 +171,15 @@ int main(int argc, char** argv) {
             "  --telemetry FILE  drone telemetry file (default: auto-detect next to the video)\n"
             "  --gimbal-pitch DEG  fixed gimbal pitch for ground-plane ranging (0=level, -90=nadir;\n"
             "                 overrides telemetry attitude; for clips with a known, held pitch)\n"
-            "  --map          show a map side panel: the drone, and the locked target's\n"
-            "                 estimated position + trail (needs GPS in the telemetry; tiles are downloaded\n"
-            "                 once and cached, see the map: config section)\n"
+            "  --map          show a map side panel: the drone, the locked target's estimated\n"
+            "                 position, and the path of every target locked so far, with a legend\n"
+            "                 (needs GPS in the telemetry; tiles are downloaded once and cached,\n"
+            "                 see the map: config section)\n"
             "  --map-width N  width of the map side panel in px (default: 480)\n"
             "  --heading-offset DEG  camera heading = gimbal yaw + DEG (default: measured from\n"
             "                 the clip; set it when the camera is panned off the nose throughout)\n"
             "  keys:  click=lock  r=reset  space=pause  s=screenshot  q/ESC=quit\n"
-            "  map:   drag=pan  wheel or +/- = zoom  double-click or f = follow again\n",
+            "  map:   drag=pan  wheel or +/- = zoom  double-click or f = follow again  c=clear paths\n",
             argv[0]);
         return 2;
     }
@@ -389,7 +390,8 @@ int main(int argc, char** argv) {
         }
         std::printf("[run] click a target to lock.  keys: r=reset space=pause s=shot q=quit\n");
         if (map)
-            std::printf("[run] map: drag=pan  wheel or +/- = zoom  double-click or f = follow again\n");
+            std::printf("[run] map: drag=pan  wheel or +/- = zoom  double-click or f = follow again  "
+                        "c = clear paths\n");
 
         // ---- pipeline state -------------------------------------------------
         // The capture thread feeds TWO consumers: the display gets EVERY decoded
@@ -789,6 +791,7 @@ int main(int argc, char** argv) {
                 if (key == '+' || key == '=') map_panel->zoom_by(+1);
                 if (key == '-' || key == '_') map_panel->zoom_by(-1);
                 if (key == 'f') map_panel->follow();
+                if (key == 'c') map_panel->clear_paths();
             }
             if (key == 's' && have_shown) {
                 const std::string file = "shot_" + std::to_string(shown.index) + ".png";
