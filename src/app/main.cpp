@@ -404,6 +404,7 @@ int main(int argc, char** argv) {
         std::atomic<bool>  running{true};
         std::atomic<bool>  paused{false};
         std::atomic<double> cap_ms{0.0};   // capture(decode) stage EMA, for --profile
+        const bool lock_trace = std::getenv("OT_LOCK_DEBUG") != nullptr;   // per-frame [near] trace
 
         // ---- capture thread: decode -> {infer_q (newest), disp_q (all)} ----
         std::thread capture([&] {
@@ -553,6 +554,31 @@ int main(int argc, char** argv) {
                     lock.select(big->box.center(), in.img, tracks);
                 }
                 ot::TargetState target = lock.update(in.img, tracks);
+                // OT_LOCK_DEBUG: every detection and track touching the lock box's
+                // neighbourhood, so a trace shows what the detector and the tracker
+                // each had on the target when the lock coasted.
+                if (lock_trace && target.valid()) {
+                    const ot::BBox& lb = target.box;
+                    const auto near = [&](const ot::BBox& b) {
+                        return b.x < lb.x + 2 * lb.w && b.x + b.w > lb.x - lb.w &&
+                               b.y < lb.y + 2 * lb.h && b.y + b.h > lb.y - lb.h;
+                    };
+                    std::fprintf(stderr, "[near] f=%lld %s %s id=%d lock=%.0f,%.0f,%.0fx%.0f | dets:",
+                                 static_cast<long long>(in.index),
+                                 use_roi ? "roi" : "full",
+                                 target.state == ot::LockState::Locked ? "locked" : "coast",
+                                 target.track_id, lb.x, lb.y, lb.w, lb.h);
+                    for (const auto& d : dets)
+                        if (near(d.box))
+                            std::fprintf(stderr, " (c%d %.2f %.0f,%.0f,%.0fx%.0f)", d.class_id, d.score,
+                                         d.box.x, d.box.y, d.box.w, d.box.h);
+                    std::fprintf(stderr, " | tracks:");
+                    for (const auto& t : tracks)
+                        if (near(t.box))
+                            std::fprintf(stderr, " (#%d c%d %.2f %.0f,%.0f,%.0fx%.0f)", t.id, t.class_id,
+                                         t.score, t.box.x, t.box.y, t.box.w, t.box.h);
+                    std::fprintf(stderr, "\n");
+                }
                 last_target = target;        // RAW copy: feeds ROI prediction, stays responsive
                 ++infer_frame;
 
@@ -585,7 +611,14 @@ int main(int argc, char** argv) {
                     target.frame_index = in.index;
                     target.timestamp_s = fps > 0 ? in.index / fps : 0.0;
                     target.center_norm = {target.center_px.x / W, target.center_px.y / H};
-                    sink->write(target);
+                    ot::FrameDiag diag;
+                    diag.path     = use_roi ? "roi" : "full";
+                    diag.infer_ms = infer_ms;
+                    diag.n_dets   = static_cast<int>(dets.size());
+                    if (target.state == ot::LockState::Locked)
+                        for (const auto& t : tracks)
+                            if (t.id == target.track_id) { diag.det_score = t.score; break; }
+                    sink->write(target, &diag);
                 }
 
                 const auto now = std::chrono::steady_clock::now();
