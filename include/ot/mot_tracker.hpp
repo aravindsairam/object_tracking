@@ -22,7 +22,10 @@ public:
     // BoT-SORT with ReID, pass the same embedder the lock uses — it is run on every
     // detection each frame to fuse appearance into association. `reid` may be null
     // (BoT-SORT then runs motion + GMC only, regardless of cfg.with_reid).
-    MotTracker(const TrackerCfg& cfg, int frame_rate, std::shared_ptr<ReidEmbedder> reid);
+    // `camera_motion` turns on camera-motion compensation (bytetrack / ocsort; see
+    // update()). Off, the camera shift passed to update() is ignored.
+    MotTracker(const TrackerCfg& cfg, int frame_rate, std::shared_ptr<ReidEmbedder> reid,
+               bool camera_motion = false);
 
     ~MotTracker();
 
@@ -30,7 +33,13 @@ public:
     MotTracker& operator=(MotTracker&&) noexcept;
 
     // Feeds this frame's detections; returns the currently active tracks.
-    std::vector<Track> update(const cv::Mat& frame, const std::vector<Detection>& dets);
+    // `camera_shift`: how far the scene moved since the previous update() (see
+    // CameraMotionEstimator). With camera_motion on, bytetrack / ocsort associate in
+    // stabilised coordinates (image minus the cumulative shift), so their motion
+    // model sees each object's own motion only; boxes in and out stay in image
+    // coordinates. BoT-SORT ignores it (its own GMC compensates on the image).
+    std::vector<Track> update(const cv::Mat& frame, const std::vector<Detection>& dets,
+                              const cv::Point2f& camera_shift = {0, 0});
 
 private:
     struct Impl;

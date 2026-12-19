@@ -116,6 +116,18 @@ struct TrackerCfg {
     float q_s_scaling  = 0.0001f;  // OC-SORT Kalman scale/size process-noise scale (box-size jitter).
 };
 
+// Camera-motion compensation (see ot::CameraMotionEstimator): measures how far the
+// whole image slid between frames (gimbal / airframe motion) and removes it from
+// the tracker's association, the lock's velocity/coasting and the locked-crop
+// position. Without it, an 8 px/frame gimbal move breaks the IoU match of every
+// small (~12 px) target. Costs ~1 ms CPU per frame on the inference thread.
+struct CameraMotionCfg {
+    bool  enabled      = false;
+    float min_response = 0.3f;   // phase-correlation peak response below which a frame's
+                                 // shift is rejected (treated as no motion). Measured:
+                                 // consecutive real frames 0.89-1.0, unrelated frames <= 0.2.
+};
+
 // Single-target lock behavior.
 struct LockCfg {
     int   coast_to_lost = 30;          // missing frames tolerated before declaring LOST. Referenced
@@ -238,6 +250,7 @@ struct Config {
     TilingCfg   tiling;
     TrackerCfg  tracker;
     LockCfg     lock;
+    CameraMotionCfg camera_motion;
     ReidCfg     reid;
     OutputCfg   output;
     RangeCfg    range;

@@ -14,6 +14,8 @@ struct FrameDiag {
     double      infer_ms  = 0.0;      // detect + track time for this frame
     int         n_dets    = 0;        // detections handed to the tracker
     float       det_score = -1.0f;    // detector score of the locked track; -1 = not matched
+    cv::Point2f cam_shift{0, 0};      // camera-motion estimate for this frame (px); 0 = off/rejected
+    float       cam_resp  = 0.0f;     // its phase-correlation response; 0 = off
 };
 
 // Sink for the per-frame locked-target record. Implementations write it

@@ -20,8 +20,15 @@ struct MotTracker::Impl {
     std::unique_ptr<motcpp::BaseTracker> tracker;
     std::shared_ptr<ReidEmbedder> reid;
     bool feed_embeddings = false;   // BoT-SORT + with_reid + a non-null embedder
+    // Camera-motion compensation (bytetrack / ocsort): the tracker runs in
+    // stabilised coordinates, image position minus the cumulative scene shift, in
+    // which the background stands still and a track's motion model sees only the
+    // object's own motion. BoT-SORT ignores the shift: its own GMC already
+    // compensates, working on the image.
+    bool        stabilise = false;
+    cv::Point2f offset{0, 0};       // cumulative scene shift since the first frame
 
-    Impl(const TrackerCfg& cfg, int frame_rate, std::shared_ptr<ReidEmbedder> r)
+    Impl(const TrackerCfg& cfg, int frame_rate, std::shared_ptr<ReidEmbedder> r, bool camera_motion)
         : reid(std::move(r)) {
         if (cfg.type == "bytetrack") {
             tracker = std::make_unique<motcpp::trackers::ByteTrack>(
@@ -99,28 +106,45 @@ struct MotTracker::Impl {
         // so it is safe to set unconditionally. Currently only OC-SORT reads it when
         // building its AssociationFunction; other trackers fall back to the 0.3 default.
         tracker->set_buffer_ratio(cfg.buffer_ratio);
+        stabilise = camera_motion && (cfg.type == "bytetrack" || cfg.type == "ocsort");
     }
 };
 
-MotTracker::MotTracker(const TrackerCfg& cfg, int frame_rate, std::shared_ptr<ReidEmbedder> reid)
-    : impl_(std::make_unique<Impl>(cfg, frame_rate, std::move(reid))) {}
+MotTracker::MotTracker(const TrackerCfg& cfg, int frame_rate, std::shared_ptr<ReidEmbedder> reid,
+                       bool camera_motion)
+    : impl_(std::make_unique<Impl>(cfg, frame_rate, std::move(reid), camera_motion)) {}
 
 MotTracker::~MotTracker() = default;
 MotTracker::MotTracker(MotTracker&&) noexcept = default;
 MotTracker& MotTracker::operator=(MotTracker&&) noexcept = default;
 
 std::vector<Track> MotTracker::update(const cv::Mat& frame,
-                                      const std::vector<Detection>& dets) {
+                                      const std::vector<Detection>& dets,
+                                      const cv::Point2f& camera_shift) {
     const int n = static_cast<int>(dets.size());
+
+    // Image -> tracker coordinates. kBias keeps stabilised boxes positive: OC-SORT
+    // marks "no observation yet" with a [-1,-1,-1,-1] box and tests for it as
+    // x1+y1+x2+y2 < 0 (ocsort.cpp, KalmanBoxTracker::update and the output loop), so
+    // a real box at negative coordinates would lose its velocity-direction term and
+    // be reported from the Kalman state instead of the detection. 2^17 px of
+    // headroom (minutes of continuous one-way pan) still leaves float steps of
+    // ~0.016 px. Zero when compensation is off, so that path is unchanged.
+    constexpr float kBias = 131072.0f;
+    cv::Point2f to_trk(0, 0);
+    if (impl_->stabilise) {
+        impl_->offset += camera_shift;
+        to_trk = cv::Point2f(kBias, kBias) - impl_->offset;
+    }
 
     // Build the N×6 detection matrix [x1,y1,x2,y2,conf,cls].
     Eigen::MatrixXf in(n, 6);
     for (int i = 0; i < n; ++i) {
         const BBox& b = dets[i].box;
-        in(i, 0) = b.x;
-        in(i, 1) = b.y;
-        in(i, 2) = b.x + b.w;
-        in(i, 3) = b.y + b.h;
+        in(i, 0) = b.x + to_trk.x;
+        in(i, 1) = b.y + to_trk.y;
+        in(i, 2) = b.x + b.w + to_trk.x;
+        in(i, 3) = b.y + b.h + to_trk.y;
         in(i, 4) = dets[i].score;
         in(i, 5) = static_cast<float>(dets[i].class_id);
     }
@@ -153,7 +177,7 @@ std::vector<Track> MotTracker::update(const cv::Mat& frame,
     tracks.reserve(static_cast<size_t>(out.rows()));
     for (int i = 0; i < out.rows(); ++i) {
         Track t;
-        t.box = {out(i, 0), out(i, 1), out(i, 2) - out(i, 0), out(i, 3) - out(i, 1)};
+        t.box = {out(i, 0) - to_trk.x, out(i, 1) - to_trk.y, out(i, 2) - out(i, 0), out(i, 3) - out(i, 1)};
         t.id = static_cast<int>(out(i, 4));
         t.score = out(i, 5);
         t.class_id = static_cast<int>(out(i, 6));

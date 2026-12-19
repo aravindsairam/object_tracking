@@ -88,6 +88,7 @@ add_library(ot_core
   src/detect/tiled_detector.cpp
   src/detect/detector_factory.cpp
   src/track/mot_tracker.cpp
+  src/track/camera_motion.cpp
   src/lock/lock_manager.cpp
   src/reid/histogram_embedder.cpp
   src/reid/onnx_reid_embedder.cpp
@@ -207,6 +208,23 @@ set_target_properties(test_tile_merge PROPERTIES
   BUILD_RPATH   "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}"
   INSTALL_RPATH "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}")
 
+# Logic-only unit test for the camera-motion estimator (synthetic frames, no GPU).
+add_executable(test_camera_motion tools/test_camera_motion.cpp)
+target_link_libraries(test_camera_motion PRIVATE ot_core)
+target_link_options(test_camera_motion PRIVATE -Wl,--disable-new-dtags)
+set_target_properties(test_camera_motion PROPERTIES
+  BUILD_RPATH   "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}"
+  INSTALL_RPATH "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}")
+
+# Logic-only unit test: tracker ids and the lock through a camera pan, with and
+# without camera-motion compensation (synthetic detections, no GPU).
+add_executable(test_camera_tracking tools/test_camera_tracking.cpp)
+target_link_libraries(test_camera_tracking PRIVATE ot_core)
+target_link_options(test_camera_tracking PRIVATE -Wl,--disable-new-dtags)
+set_target_properties(test_camera_tracking PROPERTIES
+  BUILD_RPATH   "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}"
+  INSTALL_RPATH "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}")
+
 # Offline detection dumper for the backend-parity / COCO-mAP accuracy audit
 # (needs the RfDetrDetector header for raw-output access, hence src/detect).
 add_executable(parity_dump tools/parity_dump.cpp)
@@ -245,7 +263,7 @@ set_target_properties(bench_pipeline PROPERTIES
 # ---- warnings on our own targets (vendored motcpp left untouched) ----------
 # -Wall -Wextra catches dead functions, unused vars/params, sign-compare slips.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  foreach(tgt ot_core object_tracking rfdetr_smoke reid_smoke test_config test_lock_appearance test_lock_reticle test_range test_geo_map test_roi test_tile_merge parity_dump test_batch_switch bench_batch_flip bench_pipeline)
+  foreach(tgt ot_core object_tracking rfdetr_smoke reid_smoke test_config test_lock_appearance test_lock_reticle test_range test_geo_map test_roi test_tile_merge test_camera_motion test_camera_tracking parity_dump test_batch_switch bench_batch_flip bench_pipeline)
     target_compile_options(${tgt} PRIVATE -Wall -Wextra)
   endforeach()
 endif()

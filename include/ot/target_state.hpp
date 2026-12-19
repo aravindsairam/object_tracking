@@ -23,7 +23,7 @@ struct TargetState {
     BBox        box;                      // measured (Locked) or predicted (Coasting)
     cv::Point2f center_px{0, 0};
     cv::Point2f center_norm{0, 0};        // center / frame size, in [0,1]
-    cv::Point2f velocity_px_s{0, 0};
+    cv::Point2f velocity_px_s{0, 0};      // relative to the scene with camera-motion compensation
     float       confidence = 0.0f;        // system-level lock confidence in [0,1]
     int         class_id = -1;            // stabilized (voted) class of the target
     int         track_id = -1;            // raw MOT track id (churns across re-acquires)

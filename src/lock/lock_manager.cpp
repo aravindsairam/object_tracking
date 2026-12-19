@@ -164,8 +164,18 @@ int LockManager::try_reacquire(const cv::Mat& frame, const std::vector<Track>& t
     return best_idx;
 }
 
-TargetState LockManager::update(const cv::Mat& frame, const std::vector<Track>& tracks) {
+TargetState LockManager::update(const cv::Mat& frame, const std::vector<Track>& tracks,
+                                const cv::Point2f& camera_shift) {
     if (locked_id_ < 0) { cur_.state = LockState::Acquiring; return cur_; }
+
+    // Carry last frame's box along with the scene, into this frame's coordinates.
+    // Then the velocity blend below measures the object's own motion relative to
+    // the scene, a coasting box moves with the scene plus that motion, and the
+    // re-acquire gate is centred where the target should be now.
+    if (cur_.valid()) {
+        cur_.box.x += camera_shift.x;
+        cur_.box.y += camera_shift.y;
+    }
 
     const Track* match = nullptr;
     for (const auto& t : tracks) {

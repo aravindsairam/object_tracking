@@ -1,4 +1,5 @@
 #include "ot/bounded_queue.hpp"
+#include "ot/camera_motion.hpp"
 #include "ot/class_map.hpp"
 #include "ot/config.hpp"
 #include "ot/detector_factory.hpp"
@@ -312,7 +313,7 @@ int main(int argc, char** argv) {
             if (warm_ms > 20.0) std::printf("[run] reid warm-up: %.0f ms\n", warm_ms);
         }
 
-        ot::MotTracker tracker(cfg.tracker, static_cast<int>(fps), reid);
+        ot::MotTracker tracker(cfg.tracker, static_cast<int>(fps), reid, cfg.camera_motion.enabled);
         // Print the association metric + gate so an A/B run shows what is really
         // active (biou also shows its buffer ratio).
         char asso[64];
@@ -338,6 +339,7 @@ int main(int argc, char** argv) {
                              cfg.lock.reacquire_margin, cfg.lock.reacquire_thresh_single);
         if (cfg.lock.smoothing > 0.0f)
             std::printf("[run] output smoothing: %.2f\n", cfg.lock.smoothing);
+        std::printf("[run] camera motion: %s\n", cfg.camera_motion.enabled ? "on" : "off");
         // Distance to the locked target, from telemetry + class-size priors.
         // Lives on the inference thread only (constructed here, used in its tail).
         ot::RangeEstimator ranger(cfg.range, W, H, class_map);
@@ -464,6 +466,23 @@ int main(int argc, char** argv) {
             };
             std::optional<Inflight> ahead;
             std::mutex det_mutex;
+
+            // Camera-motion estimate (only when enabled): run once per processed
+            // frame, in frame order, on the full working-resolution frame. On the
+            // full-SAHI paths it runs after that frame's detect was launched, so
+            // its ~1 ms of CPU overlaps the GPU work. A frame index that does not
+            // advance (loop / seek) breaks the frame-to-frame chain: restart.
+            std::unique_ptr<ot::CameraMotionEstimator> cam_est;
+            if (cfg.camera_motion.enabled)
+                cam_est = std::make_unique<ot::CameraMotionEstimator>(cfg.camera_motion.min_response);
+            int64_t cam_prev_index = -1;
+            auto estimate_camera = [&](const CapturedFrame& f) {
+                ot::CameraShift s;
+                if (!cam_est) return s;
+                if (f.index <= cam_prev_index) cam_est->reset();
+                cam_prev_index = f.index;
+                return cam_est->update(f.img);
+            };
             auto launch_full = [&](CapturedFrame&& f) {
                 Inflight fl;
                 fl.in = std::move(f);
@@ -481,6 +500,7 @@ int main(int argc, char** argv) {
                 std::vector<ot::Detection> dets;
                 bool use_roi = false;
                 std::chrono::steady_clock::time_point t0;
+                ot::CameraShift cam;         // this frame's scene shift (zero when off)
 
                 if (ahead) {
                     // Consume the prefetched full-SAHI frame; top up the pipeline
@@ -495,6 +515,7 @@ int main(int argc, char** argv) {
                         infer_q.pop_for(next, std::chrono::milliseconds(0)) == 1) {
                         ahead = launch_full(std::move(next));
                     }
+                    cam = estimate_camera(in);
                     dets = cur.dets.get();
                 } else {
                     if (!infer_q.pop(in)) break;            // closed + drained
@@ -511,7 +532,15 @@ int main(int argc, char** argv) {
 
                     t0 = std::chrono::steady_clock::now();
                     if (use_roi) {
-                        const cv::Rect roi = ot::predict_roi(last_target, cfg.lock.roi_scale, fps, W, H);
+                        // The crop is predicted from the previous frame's lock
+                        // state: move it with the scene first (predict_roi then
+                        // adds the target's own velocity).
+                        cam = estimate_camera(in);
+                        ot::TargetState pred = last_target;
+                        pred.box.x += cam.px.x;
+                        pred.box.y += cam.px.y;
+                        pred.center_px += cam.px;
+                        const cv::Rect roi = ot::predict_roi(pred, cfg.lock.roi_scale, fps, W, H);
                         std::lock_guard<std::mutex> g(det_mutex);
                         auto local = detector->detect(in.img(roi));
                         dets.reserve(local.size());
@@ -532,6 +561,7 @@ int main(int argc, char** argv) {
                             infer_q.pop_for(next, std::chrono::milliseconds(0)) == 1) {
                             ahead = launch_full(std::move(next));
                         }
+                        cam = estimate_camera(in);
                         dets = cur.dets.get();
                     }
                 }
@@ -541,7 +571,7 @@ int main(int argc, char** argv) {
                 cmds.drain(do_reset, do_click, click);
                 if (do_reset) { lock.reset(); last_target = ot::TargetState{}; ranger.reset(); }
 
-                auto tracks = tracker.update(in.img, dets);
+                auto tracks = tracker.update(in.img, dets, cam.px);
                 const double infer_ms = dur_ms(t0, std::chrono::steady_clock::now());
 
                 if (do_click) {
@@ -553,7 +583,7 @@ int main(int argc, char** argv) {
                         if (t.box.area() > big->box.area()) big = &t;
                     lock.select(big->box.center(), in.img, tracks);
                 }
-                ot::TargetState target = lock.update(in.img, tracks);
+                ot::TargetState target = lock.update(in.img, tracks, cam.px);
                 // OT_LOCK_DEBUG: every detection and track touching the lock box's
                 // neighbourhood, so a trace shows what the detector and the tracker
                 // each had on the target when the lock coasted.
@@ -563,11 +593,11 @@ int main(int argc, char** argv) {
                         return b.x < lb.x + 2 * lb.w && b.x + b.w > lb.x - lb.w &&
                                b.y < lb.y + 2 * lb.h && b.y + b.h > lb.y - lb.h;
                     };
-                    std::fprintf(stderr, "[near] f=%lld %s %s id=%d lock=%.0f,%.0f,%.0fx%.0f | dets:",
+                    std::fprintf(stderr, "[near] f=%lld %s %s id=%d lock=%.0f,%.0f,%.0fx%.0f shift=%.1f,%.1f | dets:",
                                  static_cast<long long>(in.index),
                                  use_roi ? "roi" : "full",
                                  target.state == ot::LockState::Locked ? "locked" : "coast",
-                                 target.track_id, lb.x, lb.y, lb.w, lb.h);
+                                 target.track_id, lb.x, lb.y, lb.w, lb.h, cam.px.x, cam.px.y);
                     for (const auto& d : dets)
                         if (near(d.box))
                             std::fprintf(stderr, " (c%d %.2f %.0f,%.0f,%.0fx%.0f)", d.class_id, d.score,
@@ -615,6 +645,8 @@ int main(int argc, char** argv) {
                     diag.path     = use_roi ? "roi" : "full";
                     diag.infer_ms = infer_ms;
                     diag.n_dets   = static_cast<int>(dets.size());
+                    diag.cam_shift = cam.px;
+                    diag.cam_resp  = cam.response;
                     if (target.state == ot::LockState::Locked)
                         for (const auto& t : tracks)
                             if (t.id == target.track_id) { diag.det_score = t.score; break; }

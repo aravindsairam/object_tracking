@@ -51,7 +51,13 @@ public:
 
     // Advances the state machine: follows the locked id, coasts when briefly
     // missing, and auto re-acquires by appearance+motion while coasting/lost.
-    TargetState update(const cv::Mat& frame, const std::vector<Track>& tracks);
+    // `camera_shift`: how far the scene moved since the previous update() (see
+    // CameraMotionEstimator). The last box is moved with the scene first, so the
+    // reported velocity_px_s is the target's motion RELATIVE TO THE SCENE, and a
+    // coasting box follows scene shift + that velocity. Zero = no compensation
+    // (velocity is then plain image-space motion).
+    TargetState update(const cv::Mat& frame, const std::vector<Track>& tracks,
+                       const cv::Point2f& camera_shift = {0, 0});
 
     LockState state() const { return cur_.state; }
     bool      has_target() const { return cur_.valid(); }
@@ -73,7 +79,8 @@ private:
 
     int          locked_id_ = -1;
     int          coast_ = 0;
-    cv::Point2f  vel_per_frame_{0, 0};   // smoothed center velocity (px/frame)
+    cv::Point2f  vel_per_frame_{0, 0};   // smoothed center velocity (px/frame), relative
+                                          // to the scene when a camera shift is passed
     Embedding    template_;               // appearance signature of the target
     cv::Size2f   template_size_{0, 0};
     TargetState  cur_;                    // last reported state

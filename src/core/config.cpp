@@ -1,5 +1,5 @@
-// YAML -> Config loader. One flat function reads each section (detector /
-// tiling / tracker / lock / reid / input / output / range / map) via get_or, so any
+// YAML -> Config loader. One flat function reads each section (detector / tiling /
+// tracker / lock / camera_motion / reid / input / output / range / map) via get_or, so any
 // missing key falls back to the default already set on the Config struct.
 // Unknown sections and keys are REJECTED (a typo or a key this build does not
 // understand must not load silently and run the defaults). Beyond that only the
@@ -59,8 +59,8 @@ Config load_config(const std::string& yaml_path) {
     // Strict schema: every section and key this loader reads, and nothing else.
     // Keep these lists in sync with the get_or calls below.
     require_known_keys(root, "<top level>",
-                       {"detector", "tiling", "tracker", "lock", "reid", "output", "range", "input",
-                        "map"},
+                       {"detector", "tiling", "tracker", "lock", "camera_motion", "reid", "output",
+                        "range", "input", "map"},
                        yaml_path);
     require_known_keys(root["detector"], "detector",
                        {"family", "model_path", "backend", "device", "precision", "int8_calib",
@@ -78,6 +78,8 @@ Config load_config(const std::string& yaml_path) {
                        {"coast_to_lost", "reacquire_thresh", "smoothing", "verify_thresh",
                         "reacquire_max_frac", "reacquire_margin", "reacquire_thresh_single",
                         "roi_fastpath", "roi_full_interval", "roi_scale"},
+                       yaml_path);
+    require_known_keys(root["camera_motion"], "camera_motion", {"enabled", "min_response"},
                        yaml_path);
     require_known_keys(root["reid"], "reid",
                        {"kind", "model_path", "backend", "device", "precision", "input_w", "input_h"},
@@ -163,6 +165,10 @@ Config load_config(const std::string& yaml_path) {
     cfg.lock.roi_fastpath     = get_or<bool>(l, "roi_fastpath", cfg.lock.roi_fastpath);
     cfg.lock.roi_full_interval = get_or<int>(l, "roi_full_interval", cfg.lock.roi_full_interval);
     cfg.lock.roi_scale        = get_or<float>(l, "roi_scale", cfg.lock.roi_scale);
+
+    const YAML::Node cm = root["camera_motion"];
+    cfg.camera_motion.enabled      = get_or<bool>(cm, "enabled", cfg.camera_motion.enabled);
+    cfg.camera_motion.min_response = get_or<float>(cm, "min_response", cfg.camera_motion.min_response);
 
     const YAML::Node rd = root["reid"];
     cfg.reid.kind       = get_or<std::string>(rd, "kind", cfg.reid.kind);

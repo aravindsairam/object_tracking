@@ -58,6 +58,8 @@ public:
             j["infer_ms"]  = diag->infer_ms;
             j["n_dets"]    = diag->n_dets;
             j["det_score"] = diag->det_score;
+            j["cam_shift"] = {diag->cam_shift.x, diag->cam_shift.y};
+            j["cam_resp"]  = diag->cam_resp;
         }
         out_ << j.dump() << '\n';
         out_.flush();
