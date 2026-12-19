@@ -150,15 +150,53 @@ void test_lone_fragment_survives() {
     check(run("ios", s).size() == 1, "ios: 1 box");
 }
 
-// 5. Case 2 geometry, but the fragment is class 1 and the whole box class 3.
+// 5. Different classes are different objects unless the boxes say otherwise.
+//    a) Case 2 geometry, but the fragment is class 1 and the whole box class 3:
+//       the fragment is 36x60 = 2160 against 80x60 = 4800, ratio 0.45 < 0.5, so
+//       it is too small to be "the same thing cut by the seam" -> both stay.
+//    b) Case 1 geometry (IoU 0.43 < 0.7) with two classes -> both stay.
 void test_classes_independent() {
-    std::printf("test: different classes never suppress each other\n");
+    std::printf("test: different classes with ordinary overlap stay separate\n");
     const std::vector<std::vector<ot::Detection>> s = {
         {det(540, 200, 36, 60, 0.9f, 1)}, {det(116, 200, 80, 60, 0.5f, 3)}};
-    check(run("seam", s).size() == 2, "seam: cross-tile, different classes -> 2 boxes");
+    check(run("seam", s).size() == 2, "seam: small other-class box at a seam -> 2 boxes");
+    const std::vector<std::vector<ot::Detection>> cross = {
+        {det(200, 200, 40, 100, 0.9f, 1), det(216, 200, 40, 100, 0.4f, 3)}};
+    check(run("seam", cross, 576, 576).size() == 2, "seam: IoU 0.43, different classes -> 2 boxes");
+}
+
+// 5b. One object reported under two classes (numbers from a field trace: a van
+//     seen as car = 3 and truck = 8 at once). The tracker ignores class, so each
+//     surviving duplicate becomes its own track on the same object.
+//     a) same tile, identical boxes: IoU 1.0 > 0.7 -> one box, the higher score.
+//     b) two tiles, near-identical boxes in the overlap strip:
+//        tile 0 (460,200,30,36) c8 s0.83; tile 1 local (36,200,31,37) c3 s0.63
+//        -> frame (460,200,31,37). IoU = 1080/1147 = 0.94 -> one box. Ranks:
+//        tile 0 centre x 475, d 0.65 -> c 0.71, 0.83*0.855 = 0.71;
+//        tile 1 centre x 51.5, d 0.82 -> c 0.42, 0.63*0.71 = 0.45 -> class 8 stays.
+//     c) seam fragment of another class: tile 0 (493,200,83,73) c8 s0.86, right
+//        side 576 = interior edge; tile 1 local (70,202,118,72) c3 s0.79 -> frame
+//        (494,202,118,72), not edge. inter 82*70 = 5740; IoU 5740/8815 = 0.65;
+//        inside the fragment 5740/6059 = 0.95 > 0.8; size ratio 6059/8496 = 0.71
+//        >= 0.5 -> the fragment goes, the whole class-3 box stays.
+void test_cross_class_duplicates() {
+    std::printf("test: one object under two classes is merged\n");
     const std::vector<std::vector<ot::Detection>> same = {
-        {det(200, 200, 40, 40, 0.9f, 1), det(200, 200, 40, 40, 0.8f, 3)}};
-    check(run("seam", same).size() == 2, "seam: identical boxes, different classes -> 2 boxes");
+        {det(200, 200, 114, 73, 0.62f, 3), det(200, 200, 114, 73, 0.31f, 8)}};
+    auto o = run("seam", same, 576, 576);
+    check(o.size() == 1 && o[0].class_id == 3, "seam: identical boxes, two classes -> 1 box, higher score");
+    check(run("ios", same, 576, 576).size() == 2, "ios: unchanged, class-aware -> 2 boxes");
+
+    const std::vector<std::vector<ot::Detection>> strip = {
+        {det(460, 200, 30, 36, 0.83f, 8)}, {det(36, 200, 31, 37, 0.63f, 3)}};
+    o = run("seam", strip);
+    check(o.size() == 1 && o[0].class_id == 8, "seam: near-identical boxes from two tiles -> 1 box");
+
+    const std::vector<std::vector<ot::Detection>> frag = {
+        {det(493, 200, 83, 73, 0.86f, 8)}, {det(70, 202, 118, 72, 0.79f, 3)}};
+    o = run("seam", frag);
+    check(o.size() == 1 && o[0].class_id == 3 && near(o[0].box.w, 118),
+          "seam: other-class seam fragment -> 1 box, the whole one");
 }
 
 // 6. Object 600 px wide at frame x [200, 800], wider than the 152 px strip.
@@ -224,6 +262,7 @@ int main() {
     test_two_complete_views();
     test_lone_fragment_survives();
     test_classes_independent();
+    test_cross_class_duplicates();
     test_large_object_fragments();
     test_frame_border_not_edge();
     test_full_frame_beats_fragment();

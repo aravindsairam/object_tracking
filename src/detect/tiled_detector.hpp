@@ -13,7 +13,8 @@ namespace ot {
 // whole-frame pass for large objects, and merges everything with NMS.
 // tiling.merge picks the merge: `ios` (default) = greedy intersection-over-smaller
 // by score; `seam` = IoU within a tile, IOS only for seam-cut fragments, complete
-// and central boxes ranked first.
+// and central boxes ranked first; coinciding boxes of different classes count as
+// one object.
 class TiledDetector : public Detector {
 public:
     TiledDetector(std::unique_ptr<Detector> base, const TilingCfg& cfg, float nms_iou);

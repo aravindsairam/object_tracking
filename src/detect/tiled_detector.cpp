@@ -111,21 +111,37 @@ SeamDet seam_tag(Detection d, const cv::Rect& r, int src, bool full, int W, int 
     return s;
 }
 
-// Is `d` a duplicate of the kept box `k`? Same class only. Within one source only
-// IoU counts (RF-DETR has no NMS, but two crossing objects in one image are real,
-// so the lenient IOS test must not merge them). Across sources IoU, or IOS of the
-// fragment when at least one box is a seam (edge) box.
+// One object reported under two classes (a van as both car and truck) gives boxes
+// that coincide. The tracker ignores class, so each surviving copy would become its
+// own track on the same object. Different-class boxes are therefore still merged
+// when they overlap this much, or when one is a seam-cut piece of the other: mostly
+// inside it and at least half its size (a small box of another class inside a big
+// one, e.g. a person in front of a truck, is a real second object and stays).
+constexpr float kCrossClassIou    = 0.7f;
+constexpr float kCrossClassInside = 0.8f;
+constexpr float kCrossClassSize   = 0.5f;
+
+// Is `d` a duplicate of the kept box `k`? Within one source only IoU counts
+// (RF-DETR has no NMS, but two crossing objects in one image are real, so the
+// lenient IOS test must not merge them). Across sources IoU, or IOS of the
+// fragment when at least one box is a seam (edge) box. Boxes of different classes
+// need the stricter kCrossClass* overlap above.
 bool seam_dup(const SeamDet& d, const SeamDet& k, float thresh) {
-    if (d.det.class_id != k.det.class_id) return false;
     const BBox& a = d.det.box;
     const BBox& b = k.det.box;
     const float in = inter_area(a, b);
     if (in <= 0.0f) return false;
+    const bool same_class = d.det.class_id == k.det.class_id;
     const float uni = a.area() + b.area() - in;
-    if (uni > 0.0f && in / uni > thresh) return true;
+    if (uni > 0.0f && in / uni > (same_class ? thresh : kCrossClassIou)) return true;
     if (d.src == k.src || (!d.edge && !k.edge)) return false;
-    const BBox& frag = d.edge != k.edge ? (d.edge ? a : b) : (a.area() <= b.area() ? a : b);
-    return frag.area() > 0.0f && in / frag.area() > thresh;
+    const bool a_frag = d.edge != k.edge ? d.edge : a.area() <= b.area();
+    const BBox& frag  = a_frag ? a : b;
+    const BBox& other = a_frag ? b : a;
+    if (frag.area() <= 0.0f) return false;
+    const float inside = in / frag.area();
+    if (same_class) return inside > thresh;
+    return inside > kCrossClassInside && frag.area() >= kCrossClassSize * other.area();
 }
 
 // Greedy merge: every non-edge box before every edge box, each group by rank. Edge
