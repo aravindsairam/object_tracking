@@ -124,3 +124,15 @@ range:
 #   offline: false           # true = never download, cached tiles only
 #   default_zoom: 17         # zoom while only the drone is shown
 #   max_zoom: 19
+
+# Camera-motion compensation. Each frame's global image shift (gimbal / airframe
+# motion) is measured by phase correlation and removed from the tracker's
+# association, the lock's velocity and coasting, and the locked-crop position, so
+# a gimbal move no longer breaks the ids of small targets or drags the lock off.
+# Translation only (no zoom / rotation). Measured (2026-12-19, recorded run): the
+# lock held through a gimbal move of 8 px/frame that lost it with this off, on one
+# track id; cost in the app about +2 ms per locked frame. Set enabled: false to
+# compare.
+camera_motion:
+  enabled: true
+  # min_response: 0.3        # reject a frame's shift below this correlation response

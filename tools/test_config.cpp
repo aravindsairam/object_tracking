@@ -125,15 +125,9 @@ void test_tiling_merge() {
 void test_camera_motion() {
     std::printf("test: camera_motion parses, is off by default, and rejects bad input\n");
     const ot::Config base = ot::load_config("configs/rfdetr_medium_sahi_ocsort_u8.yaml");
-    check(!base.camera_motion.enabled, "base config -> camera_motion disabled (the A/B baseline)");
-
-    const ot::Config cmc = ot::load_config("configs/rfdetr_medium_sahi_ocsort_u8_cmc.yaml");
-    check(cmc.camera_motion.enabled, "_cmc config -> camera_motion enabled");
-    check(cmc.camera_motion.min_response > 0.29f && cmc.camera_motion.min_response < 0.31f,
-          "_cmc config -> default min_response 0.3");
-    check(cmc.tracker.type == base.tracker.type && cmc.tracker.asso_func == base.tracker.asso_func &&
-          cmc.lock.roi_fastpath == base.lock.roi_fastpath && cmc.tiling.merge == base.tiling.merge,
-          "_cmc config matches the base config apart from camera_motion");
+    check(base.camera_motion.enabled, "start-from config -> camera_motion enabled");
+    check(base.camera_motion.min_response > 0.29f && base.camera_motion.min_response < 0.31f,
+          "start-from config -> default min_response 0.3");
 
     const ot::Config minimal = ot::load_config(write_tmp("cmcmin", kMinimal));
     check(!minimal.camera_motion.enabled, "no camera_motion section -> disabled");
