@@ -160,7 +160,8 @@ int main(int argc, char** argv) {
             "usage: %s <video|rtsp|camera-index> [config.yaml] [options]\n"
             "  --height N     working resolution (downscale to N px tall; 0=native)\n"
             "  --start N      seek to frame N before starting\n"
-            "  --record FILE  write the annotated video to FILE (e.g. out.mp4)\n"
+            "  --record FILE  write the annotated video to FILE (e.g. out.mp4); with --zoom /\n"
+            "                 --map the side panels are recorded too\n"
             "  --loop         restart at end of stream\n"
             "  --profile      print pipeline timing to stderr every 120 frames\n"
             "  --autolock     auto-lock the most central track (centered tracking / headless)\n"
@@ -357,20 +358,21 @@ int main(int argc, char** argv) {
         if (!out_override.empty())
             std::printf("[run] locked-target log -> %s\n", out_override.c_str());
 
-        std::unique_ptr<cv::VideoWriter> recorder;
-        if (!record_path.empty()) {
-            recorder = std::make_unique<cv::VideoWriter>(
-                record_path, cv::VideoWriter::fourcc('m', 'p', '4', 'v'),
-                fps, cv::Size(W, H));
-            if (!recorder->isOpened())
-                throw std::runtime_error("cannot open recorder '" + record_path + "'");
-            std::printf("[run] recording annotated video to %s\n", record_path.c_str());
-        }
-
         // Side panels sit to the right of the video: [video | zoom | map]. The
         // displayed image (and thus the selector's click space) is the full
         // composite size.
         const int disp_w = W + (zoom ? zoom_w : 0) + (map ? map_w : 0);
+        // --record saves what is displayed: the video plus any side panels.
+        std::unique_ptr<cv::VideoWriter> recorder;
+        if (!record_path.empty()) {
+            recorder = std::make_unique<cv::VideoWriter>(
+                record_path, cv::VideoWriter::fourcc('m', 'p', '4', 'v'),
+                fps, cv::Size(disp_w, H));
+            if (!recorder->isOpened())
+                throw std::runtime_error("cannot open recorder '" + record_path + "'");
+            std::printf("[run] recording annotated video to %s (%dx%d)\n", record_path.c_str(),
+                        disp_w, H);
+        }
         cv::namedWindow(kWindow, cv::WINDOW_NORMAL);
         cv::resizeWindow(kWindow, disp_w, H);
         ot::Selector selector(kWindow, cv::Size(disp_w, H));
@@ -782,8 +784,6 @@ int main(int argc, char** argv) {
                 const double draw_ms = dur_ms(td0, std::chrono::steady_clock::now());
                 ema_draw = ema_draw == 0.0 ? draw_ms : 0.9 * ema_draw + 0.1 * draw_ms;
 
-                if (recorder) recorder->write(df.img);   // record the W x H main frame only
-
                 // Compose main frame + side panels for display. The panels show
                 // a placeholder when nothing is locked, so the output size stays
                 // constant (no window flicker) and screenshots ('s') capture the
@@ -807,6 +807,7 @@ int main(int argc, char** argv) {
                     }
                     df.img = std::move(canvas);
                 }
+                if (recorder) recorder->write(df.img);   // the composite, as displayed
                 shown = std::move(df);
                 have_shown = true;
             }
