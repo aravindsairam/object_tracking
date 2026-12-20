@@ -3,6 +3,7 @@
 #include "ot/class_map.hpp"
 #include "ot/config.hpp"
 #include "ot/detector_factory.hpp"
+#include "ot/lock_at.hpp"
 #include "ot/lock_manager.hpp"
 #include "ot/map_panel.hpp"
 #include "ot/mot_tracker.hpp"
@@ -14,16 +15,17 @@
 #include "ot/selector.hpp"
 #include "ot/target_sink.hpp"
 #include "ot/telemetry.hpp"
+#include "ot/video_recorder.hpp"
 #include "ot/video_source.hpp"
 
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
-#include <opencv2/videoio.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -38,6 +40,18 @@
 
 namespace {
 constexpr char kWindow[] = "object_tracking";
+
+// Ctrl-C / SIGTERM: the display loop sees this like the 'q' key, so the normal
+// shutdown runs (threads joined, recording finalised, log flushed). The handler
+// only sets the flag and restores the default action, so a second Ctrl-C still
+// kills a run that does not stop. Lock-free atomic rather than volatile
+// sig_atomic_t: the handler may run on any thread, the flag is read on another.
+std::atomic<bool> g_stop_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "signal handler needs a lock-free flag");
+void on_stop_signal(int sig) {
+    g_stop_requested.store(true, std::memory_order_relaxed);
+    std::signal(sig, SIG_DFL);
+}
 
 bool ends_with(const std::string& s, const std::string& suf) {
     return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
@@ -179,6 +193,10 @@ int main(int argc, char** argv) {
             "  --map-width N  width of the map side panel in px (default: 480)\n"
             "  --heading-offset DEG  camera heading = gimbal yaw + DEG (default: measured from\n"
             "                 the clip; set it when the camera is panned off the nose throughout)\n"
+            "  --lock-at FRAME:X,Y  lock the track at working-resolution pixel X,Y once the source\n"
+            "                 reaches frame FRAME (as a click there; retried for up to 120 frames)\n"
+            "  --headless     no window, no keys: run to the end of the stream (Ctrl-C stops);\n"
+            "                 needs --record and/or --out\n"
             "  keys:  click=lock  r=reset  space=pause  s=screenshot  q/ESC=quit\n"
             "  map:   drag=pan  wheel or +/- = zoom  double-click or f = follow again\n",
             argv[0]);
@@ -202,6 +220,8 @@ int main(int argc, char** argv) {
     bool map = false;              // show the map side panel
     int  map_w = 480;              // map side-panel width in px
     double heading_offset = std::numeric_limits<double>::quiet_NaN();   // --heading-offset DEG
+    ot::LockAt lock_at;            // --lock-at FRAME:X,Y (frame -1 = not set)
+    bool headless = false;         // --headless: no window / keys / mouse
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--height" && i + 1 < argc)      target_height = std::stoi(argv[++i]);
@@ -222,7 +242,23 @@ int main(int argc, char** argv) {
             gimbal_pitch = std::stod(argv[++i]);
             have_gimbal_pitch = true;
         }
+        else if (a == "--lock-at" && i + 1 < argc) {
+            if (!ot::parse_lock_at(argv[++i], lock_at)) {
+                std::fprintf(stderr, "error: --lock-at expects FRAME:X,Y (e.g. 125:944,523), got '%s'\n",
+                             argv[i]);
+                return 2;
+            }
+        }
+        else if (a == "--headless")               headless = true;
         else if (ends_with(a, ".yaml") || ends_with(a, ".yml")) config_path = a;
+    }
+    if (headless && record_path.empty() && out_override.empty()) {
+        std::fprintf(stderr, "error: --headless needs --record FILE and/or --out FILE (nothing would be produced)\n");
+        return 2;
+    }
+    if (headless && loop) {
+        std::fprintf(stderr, "error: --headless cannot be combined with --loop (the run would never end)\n");
+        return 2;
     }
     // Enable the backend's inference timer (read in the OrtBackend ctor) before
     // any detector is built, so --profile also reports pure-inference ms.
@@ -362,20 +398,24 @@ int main(int argc, char** argv) {
         // displayed image (and thus the selector's click space) is the full
         // composite size.
         const int disp_w = W + (zoom ? zoom_w : 0) + (map ? map_w : 0);
-        // --record saves what is displayed: the video plus any side panels.
-        std::unique_ptr<cv::VideoWriter> recorder;
+        // --record saves what is displayed: the video plus any side panels. The
+        // recorder encodes on its own thread, so the display loop only pays a copy.
+        std::unique_ptr<ot::VideoRecorder> recorder;
         if (!record_path.empty()) {
-            recorder = std::make_unique<cv::VideoWriter>(
-                record_path, cv::VideoWriter::fourcc('m', 'p', '4', 'v'),
-                fps, cv::Size(disp_w, H));
-            if (!recorder->isOpened())
-                throw std::runtime_error("cannot open recorder '" + record_path + "'");
-            std::printf("[run] recording annotated video to %s (%dx%d)\n", record_path.c_str(),
-                        disp_w, H);
+            recorder = std::make_unique<ot::VideoRecorder>(record_path, disp_w, H, fps);
+            std::printf("[run] recording annotated video to %s (%dx%d, %s)\n", record_path.c_str(),
+                        recorder->encoded_width(), recorder->encoded_height(),
+                        recorder->encoder_name());
         }
-        cv::namedWindow(kWindow, cv::WINDOW_NORMAL);
-        cv::resizeWindow(kWindow, disp_w, H);
-        ot::Selector selector(kWindow, cv::Size(disp_w, H));
+        // Headless: no window, so also no mouse selector (it hooks the window).
+        std::unique_ptr<ot::Selector> selector;
+        if (headless) {
+            std::printf("[run] headless: no window\n");
+        } else {
+            cv::namedWindow(kWindow, cv::WINDOW_NORMAL);
+            cv::resizeWindow(kWindow, disp_w, H);
+            selector = std::make_unique<ot::Selector>(kWindow, cv::Size(disp_w, H));
+        }
         if (zoom) std::printf("[run] zoom side-panel enabled (%dpx wide)\n", zoom_w);
         // Display-thread only. Its tile loader runs on its own background thread.
         std::unique_ptr<ot::MapPanel> map_panel;
@@ -387,13 +427,19 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[run] map: no telemetry for this source, the panel will stay empty\n");
             // Mouse events over the window reach the panel in its own pixel space.
             const int map_x = W + (zoom ? zoom_w : 0);
-            selector.set_handler([mp = map_panel.get(), map_x](int event, int x, int y, int flags) {
-                mp->on_mouse(event, x - map_x, y, flags);
-            });
+            if (selector)
+                selector->set_handler([mp = map_panel.get(), map_x](int event, int x, int y, int flags) {
+                    mp->on_mouse(event, x - map_x, y, flags);
+                });
         }
-        std::printf("[run] click a target to lock.  keys: r=reset space=pause s=shot q=quit\n");
-        if (map)
-            std::printf("[run] map: drag=pan  wheel or +/- = zoom  double-click or f = follow again\n");
+        if (lock_at.frame >= 0)
+            std::printf("[run] --lock-at: lock at %.1f,%.1f from frame %lld\n", lock_at.px.x,
+                        lock_at.px.y, static_cast<long long>(lock_at.frame));
+        if (!headless) {
+            std::printf("[run] click a target to lock.  keys: r=reset space=pause s=shot q=quit\n");
+            if (map)
+                std::printf("[run] map: drag=pan  wheel or +/- = zoom  double-click or f = follow again\n");
+        }
 
         // ---- pipeline state -------------------------------------------------
         // The capture thread feeds TWO consumers: the display gets EVERY decoded
@@ -409,6 +455,12 @@ int main(int argc, char** argv) {
         std::atomic<bool>  paused{false};
         std::atomic<double> cap_ms{0.0};   // capture(decode) stage EMA, for --profile
         const bool lock_trace = std::getenv("OT_LOCK_DEBUG") != nullptr;   // per-frame [near] trace
+
+        // From here on a stop request ends the run through the normal shutdown
+        // below. Installed only now: before the pipeline exists there is nothing
+        // to finalise, and the default action still interrupts a long model load.
+        std::signal(SIGINT, on_stop_signal);
+        std::signal(SIGTERM, on_stop_signal);
 
         // ---- capture thread: decode -> {infer_q (newest), disp_q (all)} ----
         std::thread capture([&] {
@@ -450,6 +502,10 @@ int main(int argc, char** argv) {
             const int full_every = std::max(1, cfg.lock.roi_full_interval);
             double det_ema = 0.0;
             auto t_prev = std::chrono::steady_clock::now();
+            // --lock-at: pending until it binds, gives up, or a click takes over.
+            bool lock_at_pending = lock_at.frame >= 0;
+            int  lock_at_tries = 0;
+            constexpr int kLockAtMaxTries = 120;
 
             // One-deep software pipeline for the FULL-SAHI path: launch frame
             // N+1's detect on a worker before blocking on frame N's result, so
@@ -578,7 +634,26 @@ int main(int argc, char** argv) {
 
                 if (do_click) {
                     lock.select(click, in.img, tracks);
-                } else if (autolock && lock.state() == ot::LockState::Acquiring && !tracks.empty()) {
+                    if (lock_at_pending) {   // the user took over: the scripted lock is dropped
+                        lock_at_pending = false;
+                        std::fprintf(stderr, "[run] --lock-at: cancelled by a click\n");
+                    }
+                } else if (lock_at_pending && in.index >= lock_at.frame) {
+                    // Scripted lock: a click at the given point on every processed
+                    // frame until a track there binds (or give up).
+                    lock.select(lock_at.px, in.img, tracks);
+                    ++lock_at_tries;
+                    if (lock.state() != ot::LockState::Acquiring) {
+                        lock_at_pending = false;
+                        std::fprintf(stderr, "[run] --lock-at: locked at frame %lld\n",
+                                     static_cast<long long>(in.index));
+                    } else if (lock_at_tries >= kLockAtMaxTries) {
+                        lock_at_pending = false;
+                        std::fprintf(stderr, "[run] --lock-at: no track near %.1f,%.1f within %d frames\n",
+                                     lock_at.px.x, lock_at.px.y, kLockAtMaxTries);
+                    }
+                } else if (autolock && !lock_at_pending && lock.state() == ot::LockState::Acquiring &&
+                           !tracks.empty()) {
                     // Lock the largest track: click at its center so select() binds it.
                     const ot::Track* big = &tracks[0];
                     for (const auto& t : tracks)
@@ -684,6 +759,7 @@ int main(int argc, char** argv) {
         auto last_show = std::chrono::steady_clock::now();
         auto last_present = std::chrono::steady_clock::now();
         long prof_n = 0;
+        bool record_failed = false;
 
         while (running.load()) {
             CapturedFrame df;
@@ -807,7 +883,18 @@ int main(int argc, char** argv) {
                     }
                     df.img = std::move(canvas);
                 }
-                if (recorder) recorder->write(df.img);   // the composite, as displayed
+                if (recorder) {
+                    try {
+                        recorder->write(df.img);   // the composite, as displayed
+                    } catch (const std::exception& e) {
+                        // An encoder/disk failure ends the run: everything after it
+                        // would be missing from the recording anyway.
+                        std::fprintf(stderr, "[run] recording failed: %s\n", e.what());
+                        record_failed = true;
+                        running.store(false);
+                        break;
+                    }
+                }
                 shown = std::move(df);
                 have_shown = true;
             }
@@ -823,22 +910,29 @@ int main(int argc, char** argv) {
             // Re-show the last frame on timeout so the window stays live (e.g.
             // while paused) and keys remain responsive.
             const auto ts0 = std::chrono::steady_clock::now();
-            if (have_shown) cv::imshow(kWindow, shown.img);
-            cv::Point2f click;
-            // Ignore clicks that land in a side panel (x >= W).
-            if (selector.poll(click) && click.x < static_cast<float>(W)) cmds.post_click(click);
+            if (!headless) {
+                if (have_shown) cv::imshow(kWindow, shown.img);
+                cv::Point2f click;
+                // Ignore clicks that land in a side panel (x >= W).
+                if (selector->poll(click) && click.x < static_cast<float>(W)) cmds.post_click(click);
+            }
             const double show_ms = dur_ms(ts0, std::chrono::steady_clock::now());
             ema_show = ema_show == 0.0 ? show_ms : 0.9 * ema_show + 0.1 * show_ms;
 
             // Pace: hold this frame until its scheduled slot. waitKey is both the
             // wait and the GUI/key pump (returns early on a keypress). The bounded
             // disp_q buffers decode-time variance so the cadence stays steady.
+            // Headless keeps the same cadence with a plain sleep (no keys).
             int pace_ms = 1;
             if (interval_ms > 0.0) {
                 const double since = dur_ms(last_present, std::chrono::steady_clock::now());
                 if (since < interval_ms) pace_ms = std::max(1, static_cast<int>(std::lround(interval_ms - since)));
             }
-            const int key = cv::waitKey(pace_ms) & 0xFF;
+            int key = -1;
+            if (headless)
+                std::this_thread::sleep_for(std::chrono::milliseconds(pace_ms));
+            else
+                key = cv::waitKey(pace_ms) & 0xFF;
             last_present = std::chrono::steady_clock::now();
 
             if (fresh && profile && ++prof_n % 120 == 0) {
@@ -848,7 +942,12 @@ int main(int argc, char** argv) {
                     cap_ms.load(), ema_ms, last_det_fps, ema_draw, ema_show);
             }
 
-            if (key == 'q' || key == 27) { running.store(false); break; }
+            const bool stop = g_stop_requested.load(std::memory_order_relaxed);
+            if (key == 'q' || key == 27 || stop) {
+                if (stop) std::printf("[run] stop requested, finishing up\n");
+                running.store(false);
+                break;
+            }
             if (key == ' ') paused.store(!paused.load());
             if (key == 'r') cmds.post_reset();
             if (map_panel) {
@@ -870,10 +969,20 @@ int main(int argc, char** argv) {
         capture.join();
         infer.join();
 
-        if (recorder) recorder->release();
-        cv::destroyAllWindows();
+        if (recorder) {
+            try {
+                recorder->close();   // drain + flush + trailer: the file is playable after this
+                const ot::VideoRecorder::Stats rs = recorder->stats();
+                std::printf("[run] recorded %lld frames (write %.1f ms, encode %.1f ms per frame, queue peak %d)\n",
+                            rs.frames, rs.write_ms_mean, rs.encode_ms_mean, rs.queue_peak);
+            } catch (const std::exception& e) {
+                if (!record_failed) std::fprintf(stderr, "[run] recording failed: %s\n", e.what());
+                record_failed = true;
+            }
+        }
+        if (!headless) cv::destroyAllWindows();
         std::printf("[run] stopped\n");
-        return 0;
+        return record_failed ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
