@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -20,6 +21,15 @@ struct MotTracker::Impl {
     std::unique_ptr<motcpp::BaseTracker> tracker;
     std::shared_ptr<ReidEmbedder> reid;
     bool feed_embeddings = false;   // BoT-SORT + with_reid + a non-null embedder
+    // Camera-motion compensation (bytetrack / ocsort): the tracker runs in
+    // stabilised coordinates, image position minus the cumulative scene shift, in
+    // which the background stands still and a track's motion model sees only the
+    // object's own motion. BoT-SORT ignores the shift: its own GMC already
+    // compensates, working on the image. With no shift ever passed the offset
+    // stays exactly 0, so compensation off is the plain image-space tracker.
+    bool        stabilise = false;
+    cv::Point2f offset{0, 0};       // cumulative scene shift since the first frame
+    bool        warned_far = false; // the reduced-precision note was printed
 
     Impl(const TrackerCfg& cfg, int frame_rate, std::shared_ptr<ReidEmbedder> r)
         : reid(std::move(r)) {
@@ -99,6 +109,7 @@ struct MotTracker::Impl {
         // so it is safe to set unconditionally. Currently only OC-SORT reads it when
         // building its AssociationFunction; other trackers fall back to the 0.3 default.
         tracker->set_buffer_ratio(cfg.buffer_ratio);
+        stabilise = cfg.type == "bytetrack" || cfg.type == "ocsort";
     }
 };
 
@@ -110,17 +121,36 @@ MotTracker::MotTracker(MotTracker&&) noexcept = default;
 MotTracker& MotTracker::operator=(MotTracker&&) noexcept = default;
 
 std::vector<Track> MotTracker::update(const cv::Mat& frame,
-                                      const std::vector<Detection>& dets) {
+                                      const std::vector<Detection>& dets,
+                                      const cv::Point2f& camera_shift) {
     const int n = static_cast<int>(dets.size());
+
+    // Image -> tracker coordinates: minus the cumulative shift. Stabilised boxes
+    // may be anywhere, negative included (the patched OC-SORT tests its "no
+    // observation" placeholder by value, not by the sign of the coordinates).
+    // The limit is float32 precision of positions far from 0: box steps of
+    // ~0.03 px at 2^18 px of cumulative offset and ~0.125 px at 2^20 px (about 36
+    // minutes of nonstop 8 px/frame one-way pan at 60 fps).
+    cv::Point2f to_trk(0, 0);
+    if (impl_->stabilise) {
+        impl_->offset += camera_shift;
+        to_trk = -impl_->offset;
+        constexpr float kFar = 2097152.0f;   // 2^21 px: precision ~0.25 px
+        if (!impl_->warned_far &&
+            (std::abs(impl_->offset.x) > kFar || std::abs(impl_->offset.y) > kFar)) {
+            impl_->warned_far = true;
+            std::fprintf(stderr, "[track] camera-motion offset exceeds 2^21 px; track box precision is reduced\n");
+        }
+    }
 
     // Build the N×6 detection matrix [x1,y1,x2,y2,conf,cls].
     Eigen::MatrixXf in(n, 6);
     for (int i = 0; i < n; ++i) {
         const BBox& b = dets[i].box;
-        in(i, 0) = b.x;
-        in(i, 1) = b.y;
-        in(i, 2) = b.x + b.w;
-        in(i, 3) = b.y + b.h;
+        in(i, 0) = b.x + to_trk.x;
+        in(i, 1) = b.y + to_trk.y;
+        in(i, 2) = b.x + b.w + to_trk.x;
+        in(i, 3) = b.y + b.h + to_trk.y;
         in(i, 4) = dets[i].score;
         in(i, 5) = static_cast<float>(dets[i].class_id);
     }
@@ -153,7 +183,7 @@ std::vector<Track> MotTracker::update(const cv::Mat& frame,
     tracks.reserve(static_cast<size_t>(out.rows()));
     for (int i = 0; i < out.rows(); ++i) {
         Track t;
-        t.box = {out(i, 0), out(i, 1), out(i, 2) - out(i, 0), out(i, 3) - out(i, 1)};
+        t.box = {out(i, 0) - to_trk.x, out(i, 1) - to_trk.y, out(i, 2) - out(i, 0), out(i, 3) - out(i, 1)};
         t.id = static_cast<int>(out(i, 4));
         t.score = out(i, 5);
         t.class_id = static_cast<int>(out(i, 6));

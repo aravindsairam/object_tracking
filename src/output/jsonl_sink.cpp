@@ -28,7 +28,7 @@ public:
     explicit JsonlSink(const std::string& path) : out_(path, std::ios::trunc) {
         if (!out_) throw std::runtime_error("JsonlSink: cannot open '" + path + "'");
     }
-    void write(const TargetState& s) override {
+    void write(const TargetState& s, const FrameDiag* diag) override {
         nlohmann::json j = {
             {"frame", s.frame_index},
             {"t", s.timestamp_s},
@@ -53,6 +53,14 @@ public:
             j["target_lon"] = s.target_lon;
             j["bearing_deg"] = s.bearing_deg;
         }
+        if (diag) {
+            j["path"]      = diag->path;
+            j["infer_ms"]  = diag->infer_ms;
+            j["n_dets"]    = diag->n_dets;
+            j["det_score"] = diag->det_score;
+            j["cam_shift"] = {diag->cam_shift.x, diag->cam_shift.y};
+            j["cam_resp"]  = diag->cam_resp;
+        }
         out_ << j.dump() << '\n';
         out_.flush();
     }
@@ -63,7 +71,7 @@ private:
 
 class NullSink : public TargetSink {
 public:
-    void write(const TargetState&) override {}
+    void write(const TargetState&, const FrameDiag*) override {}
 };
 }  // namespace
 

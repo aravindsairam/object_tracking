@@ -1,4 +1,5 @@
-// Unit test for the locked-ROI search window (no GPU/model/video — pure geometry).
+// Unit test for the locked-ROI search window (no GPU/model/video — pure geometry),
+// plus the strict parser of the --lock-at FRAME:X,Y option.
 //
 // The window is cut out of the frame with `img(roi)`, which THROWS if the rect
 // leaves the image — and that runs on the inference thread, so a bad rect aborts
@@ -6,6 +7,7 @@
 // border-clipped 320x278 crop silently became two 278x278 tiles instead of one.
 //
 //   ./build/test_roi
+#include "ot/lock_at.hpp"
 #include "ot/roi.hpp"
 
 #include <cmath>
@@ -117,6 +119,29 @@ void test_sweep_always_inside_and_square() {
     check(bad == 0, "every rect inside and square");
 }
 
+void test_parse_lock_at() {
+    std::printf("test: --lock-at FRAME:X,Y parsing\n");
+    ot::LockAt la;
+    check(ot::parse_lock_at("125:944,523", la) && la.frame == 125 && la.px.x == 944.0f &&
+          la.px.y == 523.0f, "125:944,523");
+    check(ot::parse_lock_at("0:0,0", la) && la.frame == 0 && la.px.x == 0.0f && la.px.y == 0.0f,
+          "0:0,0");
+    check(ot::parse_lock_at("10:12.5,7.25", la) && la.frame == 10 && la.px.x == 12.5f &&
+          la.px.y == 7.25f, "10:12.5,7.25 (floats)");
+
+    const char* bad[] = {"", "125", "125:944", "a:1,2", "-1:1,2", "+1:1,2", "1:nan,2", "1:1,inf",
+                         "1:1,2,3", "1:1,2x", "1:1,2 ", " 1:1,2", "1: 1,2", "1:,2", "1:1,",
+                         ":1,2", "1.5:1,2", "99999999999999999999:1,2"};
+    for (const char* s : bad) {
+        ot::LockAt out;
+        out.frame = 7;
+        const bool ok = ot::parse_lock_at(s, out);
+        char msg[96];
+        std::snprintf(msg, sizeof msg, "rejects \"%s\" (and leaves the output alone)", s);
+        check(!ok && out.frame == 7, msg);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -126,6 +151,7 @@ int main() {
     test_non_finite_inputs();
     test_large_target_and_small_frame();
     test_sweep_always_inside_and_square();
+    test_parse_lock_at();
     std::printf("%s (%d failure%s)\n", failures == 0 ? "ALL PASS" : "FAILED", failures,
                 failures == 1 ? "" : "s");
     return failures == 0 ? 0 : 1;

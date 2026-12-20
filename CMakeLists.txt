@@ -60,10 +60,20 @@ endif()
 # patches/motcpp-local-fixes.patch (base: upstream b35c189). Without them the
 # giou/diou/ciou association paths read out of bounds and biou does not exist,
 # so refuse to configure against an unpatched tree.
+# A tree with an older version of the patch builds but lacks OC-SORT's placeholder
+# fix (real boxes at negative stabilised coordinates taken for "no observation").
 file(STRINGS "${CMAKE_SOURCE_DIR}/third_party/motcpp/include/motcpp/tracker.hpp"
      _motcpp_patched REGEX "set_buffer_ratio")
 if(NOT _motcpp_patched)
   message(FATAL_ERROR "third_party/motcpp is missing patches/motcpp-local-fixes.patch. Apply it:\n"
+                      "  git -C third_party/motcpp apply ../../patches/motcpp-local-fixes.patch")
+endif()
+file(STRINGS "${CMAKE_SOURCE_DIR}/third_party/motcpp/src/trackers/ocsort.cpp"
+     _motcpp_patch_current REGEX "is_placeholder_obs")
+if(NOT _motcpp_patch_current)
+  message(FATAL_ERROR "third_party/motcpp has an older version of patches/motcpp-local-fixes.patch. "
+                      "Re-apply the current one:\n"
+                      "  git -C third_party/motcpp checkout -- .\n"
                       "  git -C third_party/motcpp apply ../../patches/motcpp-local-fixes.patch")
 endif()
 # Build only the library: no tests/examples/tools/install, ONNX off until M5.
@@ -88,10 +98,12 @@ add_library(ot_core
   src/detect/tiled_detector.cpp
   src/detect/detector_factory.cpp
   src/track/mot_tracker.cpp
+  src/track/camera_motion.cpp
   src/lock/lock_manager.cpp
   src/reid/histogram_embedder.cpp
   src/reid/onnx_reid_embedder.cpp
   src/output/jsonl_sink.cpp
+  src/output/video_recorder.cpp
   src/geo/telemetry.cpp
   src/geo/embedded_telemetry.cpp
   src/geo/range_estimator.cpp
@@ -197,6 +209,42 @@ set_target_properties(test_roi PROPERTIES
   BUILD_RPATH   "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}"
   INSTALL_RPATH "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}")
 
+# Logic-only unit test for the SAHI cross-tile merge modes (fake detector, no GPU;
+# needs the TiledDetector header, hence src/detect).
+add_executable(test_tile_merge tools/test_tile_merge.cpp)
+target_link_libraries(test_tile_merge PRIVATE ot_core)
+target_include_directories(test_tile_merge PRIVATE ${CMAKE_SOURCE_DIR}/src/detect)
+target_link_options(test_tile_merge PRIVATE -Wl,--disable-new-dtags)
+set_target_properties(test_tile_merge PROPERTIES
+  BUILD_RPATH   "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}"
+  INSTALL_RPATH "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}")
+
+# Logic-only unit test for the camera-motion estimator (synthetic frames, no GPU).
+add_executable(test_camera_motion tools/test_camera_motion.cpp)
+target_link_libraries(test_camera_motion PRIVATE ot_core)
+target_link_options(test_camera_motion PRIVATE -Wl,--disable-new-dtags)
+set_target_properties(test_camera_motion PROPERTIES
+  BUILD_RPATH   "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}"
+  INSTALL_RPATH "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}")
+
+# Logic-only unit test: tracker ids and the lock through a camera pan, with and
+# without camera-motion compensation (synthetic detections, no GPU).
+add_executable(test_camera_tracking tools/test_camera_tracking.cpp)
+target_link_libraries(test_camera_tracking PRIVATE ot_core)
+target_link_options(test_camera_tracking PRIVATE -Wl,--disable-new-dtags)
+set_target_properties(test_camera_tracking PROPERTIES
+  BUILD_RPATH   "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}"
+  INSTALL_RPATH "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}")
+
+# Recorder smoke test: synthetic frames through VideoRecorder, then decoded back
+# and checked (frame count, size, rate, BT.709 colour). Uses the video encoder only.
+add_executable(video_recorder_smoke tools/video_recorder_smoke.cpp)
+target_link_libraries(video_recorder_smoke PRIVATE ot_core)
+target_link_options(video_recorder_smoke PRIVATE -Wl,--disable-new-dtags)
+set_target_properties(video_recorder_smoke PROPERTIES
+  BUILD_RPATH   "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}"
+  INSTALL_RPATH "${ORT_ROOT}/lib;${CUDA_LIB_DIR};${TENSORRT_LIB_DIR}")
+
 # Offline detection dumper for the backend-parity / COCO-mAP accuracy audit
 # (needs the RfDetrDetector header for raw-output access, hence src/detect).
 add_executable(parity_dump tools/parity_dump.cpp)
@@ -235,7 +283,7 @@ set_target_properties(bench_pipeline PROPERTIES
 # ---- warnings on our own targets (vendored motcpp left untouched) ----------
 # -Wall -Wextra catches dead functions, unused vars/params, sign-compare slips.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  foreach(tgt ot_core object_tracking rfdetr_smoke reid_smoke test_config test_lock_appearance test_lock_reticle test_range test_geo_map test_roi parity_dump test_batch_switch bench_batch_flip bench_pipeline)
+  foreach(tgt ot_core object_tracking rfdetr_smoke reid_smoke test_config test_lock_appearance test_lock_reticle test_range test_geo_map test_roi test_tile_merge test_camera_motion test_camera_tracking video_recorder_smoke parity_dump test_batch_switch bench_batch_flip bench_pipeline)
     target_compile_options(${tgt} PRIVATE -Wall -Wextra)
   endforeach()
 endif()

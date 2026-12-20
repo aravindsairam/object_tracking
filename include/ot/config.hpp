@@ -33,6 +33,7 @@ struct TilingCfg {
     int   tile       = 640;    // tile size (px); match detector input_size
     float overlap    = 0.2f;   // fractional overlap between adjacent tiles
     bool  full_frame = true;   // also run one whole-frame pass (catches large objects)
+    std::string merge = "ios"; // ios | seam — cross-tile duplicate merge (see TiledDetector)
 };
 
 // Multi-object tracker selection and association tuning. The detector feeds the
@@ -113,6 +114,18 @@ struct TrackerCfg {
     float q_xy_scaling = 0.01f;    // OC-SORT Kalman position process-noise scale. LOWER = smoother,
                                    // laggier box (damps jitter at the source); higher = snappier.
     float q_s_scaling  = 0.0001f;  // OC-SORT Kalman scale/size process-noise scale (box-size jitter).
+};
+
+// Camera-motion compensation (see ot::CameraMotionEstimator): measures how far the
+// whole image slid between frames (gimbal / airframe motion) and removes it from
+// the tracker's association, the lock's velocity/coasting and the locked-crop
+// position. Without it, an 8 px/frame gimbal move breaks the IoU match of every
+// small (~12 px) target. Costs ~1 ms CPU per frame on the inference thread.
+struct CameraMotionCfg {
+    bool  enabled      = false;
+    float min_response = 0.3f;   // phase-correlation peak response below which a frame's
+                                 // shift is rejected (treated as no motion). Measured:
+                                 // consecutive real frames 0.89-1.0, unrelated frames <= 0.2.
 };
 
 // Single-target lock behavior.
@@ -237,6 +250,7 @@ struct Config {
     TilingCfg   tiling;
     TrackerCfg  tracker;
     LockCfg     lock;
+    CameraMotionCfg camera_motion;
     ReidCfg     reid;
     OutputCfg   output;
     RangeCfg    range;

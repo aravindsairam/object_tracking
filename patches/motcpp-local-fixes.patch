@@ -219,10 +219,40 @@ index 7841bde..7aa650b 100644
  };
  
 diff --git a/src/trackers/ocsort.cpp b/src/trackers/ocsort.cpp
-index e1958a6..c98e70d 100644
+index e1958a6..010c178 100644
 --- a/src/trackers/ocsort.cpp
 +++ b/src/trackers/ocsort.cpp
-@@ -410,7 +410,7 @@ Eigen::MatrixXf OCSort::update(const Eigen::MatrixXf& dets,
+@@ -20,6 +20,14 @@ Eigen::Vector4f convert_x_to_bbox_impl(const Eigen::VectorXf& x);
+ Eigen::Vector2f speed_direction(const Eigen::VectorXf& bbox1, const Eigen::VectorXf& bbox2);
+ Eigen::Vector4f convert_x_to_bbox(const Eigen::VectorXf& x);
+ 
++namespace {
++// The "no observation" placeholder is exactly [-1,-1,-1,-1,...]. Testing the
++// coordinate sum's sign instead mistakes a real box at negative coordinates for it.
++inline bool is_placeholder_obs(const Eigen::VectorXf& b) {
++    return b.size() >= 4 && b(0) == -1.0f && b(1) == -1.0f && b(2) == -1.0f && b(3) == -1.0f;
++}
++} // anonymous namespace
++
+ // Helper function: k_previous_obs implementation
+ Eigen::VectorXf k_previous_obs(const std::unordered_map<int, Eigen::VectorXf>& observations,
+                                 int cur_age, int k, bool is_obb) {
+@@ -92,12 +100,11 @@ void KalmanBoxTracker::update(const Eigen::VectorXf& bbox, int cls, int det_ind)
+         cls_ = cls;
+         
+         // Calculate velocity direction if we have previous observation
+-        float last_sum = last_observation_.head<4>().sum();
+-        if (last_sum >= 0) {  // Has previous observation
++        if (!is_placeholder_obs(last_observation_)) {  // Has previous observation
+             Eigen::VectorXf previous_box = motcpp::trackers::k_previous_obs(observations_, age_, delta_t_, false);
+             
+             // Check if previous_box is valid (not placeholder)
+-            if (previous_box.size() >= 4 && previous_box.head<4>().sum() >= 0) {
++            if (previous_box.size() >= 4 && !is_placeholder_obs(previous_box)) {
+                 velocity_ = speed_direction(previous_box.head<4>(), bbox.head<4>());
+             } else {
+                 velocity_ = speed_direction(last_observation_.head<4>(), bbox.head<4>());
+@@ -410,7 +417,7 @@ Eigen::MatrixXf OCSort::update(const Eigen::MatrixXf& dets,
      Eigen::MatrixXf dets_for_assoc = dets_high.leftCols(5);
      Eigen::MatrixXf trks_for_assoc = trks.leftCols(5);
      // Create association function
@@ -231,7 +261,7 @@ index e1958a6..c98e70d 100644
      ocsort_assoc::AssociateResult assoc_result = ocsort_assoc::associate(dets_for_assoc, trks_for_assoc,
                                              asso_func, asso_threshold_,
                                              velocities, k_observations,
-@@ -435,7 +435,7 @@ Eigen::MatrixXf OCSort::update(const Eigen::MatrixXf& dets,
+@@ -435,7 +442,7 @@ Eigen::MatrixXf OCSort::update(const Eigen::MatrixXf& dets,
          }
          
          Eigen::MatrixXf dets_second_for_assoc = dets_second.leftCols(5);
@@ -240,7 +270,7 @@ index e1958a6..c98e70d 100644
          Eigen::MatrixXf iou_left = asso_func_byte(dets_second_for_assoc, u_trks.leftCols(5));
          
          float max_iou = iou_left.maxCoeff();
-@@ -491,7 +491,7 @@ Eigen::MatrixXf OCSort::update(const Eigen::MatrixXf& dets,
+@@ -491,7 +498,7 @@ Eigen::MatrixXf OCSort::update(const Eigen::MatrixXf& dets,
              }
          }
          
@@ -249,6 +279,15 @@ index e1958a6..c98e70d 100644
          Eigen::MatrixXf iou_left = asso_func_rematch(left_dets.leftCols(4), left_trks.leftCols(4));
          float max_iou = iou_left.maxCoeff();
          
+@@ -564,7 +571,7 @@ Eigen::MatrixXf OCSort::update(const Eigen::MatrixXf& dets,
+         
+         Eigen::Vector4f d;
+         Eigen::VectorXf last_obs = trk.last_observation();
+-        if (last_obs.size() >= 4 && last_obs.head<4>().sum() < 0) {
++        if (is_placeholder_obs(last_obs)) {
+             d = trk.get_state();
+         } else {
+             d = last_obs.head<4>();
 diff --git a/tests/test_iou.cpp b/tests/test_iou.cpp
 index f58b1af..5c961a4 100644
 --- a/tests/test_iou.cpp

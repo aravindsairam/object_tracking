@@ -105,12 +105,63 @@ void test_tracker_association_keys() {
     check(bad.find("asso_func") != std::string::npos, "unknown asso_func value is rejected");
 }
 
+void test_tiling_merge() {
+    std::printf("test: tiling.merge parses and rejects unknown values\n");
+    const ot::Config base = ot::load_config("configs/rfdetr_medium_sahi_ocsort_u8.yaml");
+    check(base.tiling.merge == "seam", "start-from config uses the seam merge");
+
+    const ot::Config plain = ot::load_config("configs/rfdetr_medium_sahi.yaml");
+    check(plain.tiling.merge == "ios", "a config without tiling.merge keeps the ios default");
+
+    const std::string ok = load_error("mergeseam", std::string(kMinimal) +
+                                      "tiling:\n  merge: seam\n");
+    check(ok.empty(), "tiling.merge: seam loads");
+
+    const std::string bad = load_error("mergebad", std::string(kMinimal) +
+                                       "tiling:\n  merge: bogus\n");
+    check(bad.find("tiling.merge") != std::string::npos, "unknown tiling.merge value is rejected");
+}
+
+void test_camera_motion() {
+    std::printf("test: camera_motion parses, is off by default, and rejects bad input\n");
+    const ot::Config base = ot::load_config("configs/rfdetr_medium_sahi_ocsort_u8.yaml");
+    check(!base.camera_motion.enabled, "base config -> camera_motion disabled (the A/B baseline)");
+
+    const ot::Config cmc = ot::load_config("configs/rfdetr_medium_sahi_ocsort_u8_cmc.yaml");
+    check(cmc.camera_motion.enabled, "_cmc config -> camera_motion enabled");
+    check(cmc.camera_motion.min_response > 0.29f && cmc.camera_motion.min_response < 0.31f,
+          "_cmc config -> default min_response 0.3");
+    check(cmc.tracker.type == base.tracker.type && cmc.tracker.asso_func == base.tracker.asso_func &&
+          cmc.lock.roi_fastpath == base.lock.roi_fastpath && cmc.tiling.merge == base.tiling.merge,
+          "_cmc config matches the base config apart from camera_motion");
+
+    const ot::Config minimal = ot::load_config(write_tmp("cmcmin", kMinimal));
+    check(!minimal.camera_motion.enabled, "no camera_motion section -> disabled");
+
+    const ot::Config set = ot::load_config(write_tmp("cmcset", std::string(kMinimal) +
+                                           "camera_motion:\n  enabled: true\n  min_response: 0.5\n"));
+    check(set.camera_motion.enabled && set.camera_motion.min_response > 0.49f &&
+              set.camera_motion.min_response < 0.51f,
+          "camera_motion.enabled / min_response are read");
+
+    const std::string typo = load_error("cmctypo", std::string(kMinimal) +
+                                        "camera_motion:\n  enable: true\n");
+    check(typo.find("enable") != std::string::npos && typo.find("camera_motion") != std::string::npos,
+          "unknown camera_motion key names the key and the section");
+
+    const std::string badtype = load_error("cmcbad", std::string(kMinimal) +
+                                           "camera_motion:\n  enabled: maybe\n");
+    check(!badtype.empty(), "camera_motion.enabled that is not a bool is rejected");
+}
+
 }  // namespace
 
 int main() {
     test_shipped_configs_load();
     test_unknown_keys_rejected();
     test_tracker_association_keys();
+    test_tiling_merge();
+    test_camera_motion();
     std::printf("%s (%d failure%s)\n", failures == 0 ? "ALL PASS" : "FAILED", failures,
                 failures == 1 ? "" : "s");
     return failures == 0 ? 0 : 1;

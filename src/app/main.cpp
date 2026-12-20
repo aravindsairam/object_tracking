@@ -1,7 +1,9 @@
 #include "ot/bounded_queue.hpp"
+#include "ot/camera_motion.hpp"
 #include "ot/class_map.hpp"
 #include "ot/config.hpp"
 #include "ot/detector_factory.hpp"
+#include "ot/lock_at.hpp"
 #include "ot/lock_manager.hpp"
 #include "ot/map_panel.hpp"
 #include "ot/mot_tracker.hpp"
@@ -13,16 +15,17 @@
 #include "ot/selector.hpp"
 #include "ot/target_sink.hpp"
 #include "ot/telemetry.hpp"
+#include "ot/video_recorder.hpp"
 #include "ot/video_source.hpp"
 
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
-#include <opencv2/videoio.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -37,6 +40,18 @@
 
 namespace {
 constexpr char kWindow[] = "object_tracking";
+
+// Ctrl-C / SIGTERM: the display loop sees this like the 'q' key, so the normal
+// shutdown runs (threads joined, recording finalised, log flushed). The handler
+// only sets the flag and restores the default action, so a second Ctrl-C still
+// kills a run that does not stop. Lock-free atomic rather than volatile
+// sig_atomic_t: the handler may run on any thread, the flag is read on another.
+std::atomic<bool> g_stop_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "signal handler needs a lock-free flag");
+void on_stop_signal(int sig) {
+    g_stop_requested.store(true, std::memory_order_relaxed);
+    std::signal(sig, SIG_DFL);
+}
 
 bool ends_with(const std::string& s, const std::string& suf) {
     return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
@@ -159,7 +174,8 @@ int main(int argc, char** argv) {
             "usage: %s <video|rtsp|camera-index> [config.yaml] [options]\n"
             "  --height N     working resolution (downscale to N px tall; 0=native)\n"
             "  --start N      seek to frame N before starting\n"
-            "  --record FILE  write the annotated video to FILE (e.g. out.mp4)\n"
+            "  --record FILE  write the annotated video to FILE (e.g. out.mp4); with --zoom /\n"
+            "                 --map the side panels are recorded too\n"
             "  --loop         restart at end of stream\n"
             "  --profile      print pipeline timing to stderr every 120 frames\n"
             "  --autolock     auto-lock the most central track (centered tracking / headless)\n"
@@ -177,6 +193,10 @@ int main(int argc, char** argv) {
             "  --map-width N  width of the map side panel in px (default: 480)\n"
             "  --heading-offset DEG  camera heading = gimbal yaw + DEG (default: measured from\n"
             "                 the clip; set it when the camera is panned off the nose throughout)\n"
+            "  --lock-at FRAME:X,Y  lock the track at working-resolution pixel X,Y once the source\n"
+            "                 reaches frame FRAME (as a click there; retried for up to 120 frames)\n"
+            "  --headless     no window, no keys: run to the end of the stream (Ctrl-C stops);\n"
+            "                 needs --record and/or --out\n"
             "  keys:  click=lock  r=reset  space=pause  s=screenshot  q/ESC=quit\n"
             "  map:   drag=pan  wheel or +/- = zoom  double-click or f = follow again\n",
             argv[0]);
@@ -200,6 +220,8 @@ int main(int argc, char** argv) {
     bool map = false;              // show the map side panel
     int  map_w = 480;              // map side-panel width in px
     double heading_offset = std::numeric_limits<double>::quiet_NaN();   // --heading-offset DEG
+    ot::LockAt lock_at;            // --lock-at FRAME:X,Y (frame -1 = not set)
+    bool headless = false;         // --headless: no window / keys / mouse
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--height" && i + 1 < argc)      target_height = std::stoi(argv[++i]);
@@ -220,7 +242,23 @@ int main(int argc, char** argv) {
             gimbal_pitch = std::stod(argv[++i]);
             have_gimbal_pitch = true;
         }
+        else if (a == "--lock-at" && i + 1 < argc) {
+            if (!ot::parse_lock_at(argv[++i], lock_at)) {
+                std::fprintf(stderr, "error: --lock-at expects FRAME:X,Y (e.g. 125:944,523), got '%s'\n",
+                             argv[i]);
+                return 2;
+            }
+        }
+        else if (a == "--headless")               headless = true;
         else if (ends_with(a, ".yaml") || ends_with(a, ".yml")) config_path = a;
+    }
+    if (headless && record_path.empty() && out_override.empty()) {
+        std::fprintf(stderr, "error: --headless needs --record FILE and/or --out FILE (nothing would be produced)\n");
+        return 2;
+    }
+    if (headless && loop) {
+        std::fprintf(stderr, "error: --headless cannot be combined with --loop (the run would never end)\n");
+        return 2;
     }
     // Enable the backend's inference timer (read in the OrtBackend ctor) before
     // any detector is built, so --profile also reports pure-inference ms.
@@ -338,6 +376,7 @@ int main(int argc, char** argv) {
                              cfg.lock.reacquire_margin, cfg.lock.reacquire_thresh_single);
         if (cfg.lock.smoothing > 0.0f)
             std::printf("[run] output smoothing: %.2f\n", cfg.lock.smoothing);
+        std::printf("[run] camera motion: %s\n", cfg.camera_motion.enabled ? "on" : "off");
         // Distance to the locked target, from telemetry + class-size priors.
         // Lives on the inference thread only (constructed here, used in its tail).
         ot::RangeEstimator ranger(cfg.range, W, H, class_map);
@@ -355,23 +394,28 @@ int main(int argc, char** argv) {
         if (!out_override.empty())
             std::printf("[run] locked-target log -> %s\n", out_override.c_str());
 
-        std::unique_ptr<cv::VideoWriter> recorder;
-        if (!record_path.empty()) {
-            recorder = std::make_unique<cv::VideoWriter>(
-                record_path, cv::VideoWriter::fourcc('m', 'p', '4', 'v'),
-                fps, cv::Size(W, H));
-            if (!recorder->isOpened())
-                throw std::runtime_error("cannot open recorder '" + record_path + "'");
-            std::printf("[run] recording annotated video to %s\n", record_path.c_str());
-        }
-
         // Side panels sit to the right of the video: [video | zoom | map]. The
         // displayed image (and thus the selector's click space) is the full
         // composite size.
         const int disp_w = W + (zoom ? zoom_w : 0) + (map ? map_w : 0);
-        cv::namedWindow(kWindow, cv::WINDOW_NORMAL);
-        cv::resizeWindow(kWindow, disp_w, H);
-        ot::Selector selector(kWindow, cv::Size(disp_w, H));
+        // --record saves what is displayed: the video plus any side panels. The
+        // recorder encodes on its own thread, so the display loop only pays a copy.
+        std::unique_ptr<ot::VideoRecorder> recorder;
+        if (!record_path.empty()) {
+            recorder = std::make_unique<ot::VideoRecorder>(record_path, disp_w, H, fps);
+            std::printf("[run] recording annotated video to %s (%dx%d, %s)\n", record_path.c_str(),
+                        recorder->encoded_width(), recorder->encoded_height(),
+                        recorder->encoder_name());
+        }
+        // Headless: no window, so also no mouse selector (it hooks the window).
+        std::unique_ptr<ot::Selector> selector;
+        if (headless) {
+            std::printf("[run] headless: no window\n");
+        } else {
+            cv::namedWindow(kWindow, cv::WINDOW_NORMAL);
+            cv::resizeWindow(kWindow, disp_w, H);
+            selector = std::make_unique<ot::Selector>(kWindow, cv::Size(disp_w, H));
+        }
         if (zoom) std::printf("[run] zoom side-panel enabled (%dpx wide)\n", zoom_w);
         // Display-thread only. Its tile loader runs on its own background thread.
         std::unique_ptr<ot::MapPanel> map_panel;
@@ -383,13 +427,19 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[run] map: no telemetry for this source, the panel will stay empty\n");
             // Mouse events over the window reach the panel in its own pixel space.
             const int map_x = W + (zoom ? zoom_w : 0);
-            selector.set_handler([mp = map_panel.get(), map_x](int event, int x, int y, int flags) {
-                mp->on_mouse(event, x - map_x, y, flags);
-            });
+            if (selector)
+                selector->set_handler([mp = map_panel.get(), map_x](int event, int x, int y, int flags) {
+                    mp->on_mouse(event, x - map_x, y, flags);
+                });
         }
-        std::printf("[run] click a target to lock.  keys: r=reset space=pause s=shot q=quit\n");
-        if (map)
-            std::printf("[run] map: drag=pan  wheel or +/- = zoom  double-click or f = follow again\n");
+        if (lock_at.frame >= 0)
+            std::printf("[run] --lock-at: lock at %.1f,%.1f from frame %lld\n", lock_at.px.x,
+                        lock_at.px.y, static_cast<long long>(lock_at.frame));
+        if (!headless) {
+            std::printf("[run] click a target to lock.  keys: r=reset space=pause s=shot q=quit\n");
+            if (map)
+                std::printf("[run] map: drag=pan  wheel or +/- = zoom  double-click or f = follow again\n");
+        }
 
         // ---- pipeline state -------------------------------------------------
         // The capture thread feeds TWO consumers: the display gets EVERY decoded
@@ -404,6 +454,13 @@ int main(int argc, char** argv) {
         std::atomic<bool>  running{true};
         std::atomic<bool>  paused{false};
         std::atomic<double> cap_ms{0.0};   // capture(decode) stage EMA, for --profile
+        const bool lock_trace = std::getenv("OT_LOCK_DEBUG") != nullptr;   // per-frame [near] trace
+
+        // From here on a stop request ends the run through the normal shutdown
+        // below. Installed only now: before the pipeline exists there is nothing
+        // to finalise, and the default action still interrupts a long model load.
+        std::signal(SIGINT, on_stop_signal);
+        std::signal(SIGTERM, on_stop_signal);
 
         // ---- capture thread: decode -> {infer_q (newest), disp_q (all)} ----
         std::thread capture([&] {
@@ -445,6 +502,10 @@ int main(int argc, char** argv) {
             const int full_every = std::max(1, cfg.lock.roi_full_interval);
             double det_ema = 0.0;
             auto t_prev = std::chrono::steady_clock::now();
+            // --lock-at: pending until it binds, gives up, or a click takes over.
+            bool lock_at_pending = lock_at.frame >= 0;
+            int  lock_at_tries = 0;
+            constexpr int kLockAtMaxTries = 120;
 
             // One-deep software pipeline for the FULL-SAHI path: launch frame
             // N+1's detect on a worker before blocking on frame N's result, so
@@ -463,6 +524,23 @@ int main(int argc, char** argv) {
             };
             std::optional<Inflight> ahead;
             std::mutex det_mutex;
+
+            // Camera-motion estimate (only when enabled): run once per processed
+            // frame, in frame order, on the full working-resolution frame. On the
+            // full-SAHI paths it runs after that frame's detect was launched, so
+            // its ~1 ms of CPU overlaps the GPU work. A frame index that does not
+            // advance (loop / seek) breaks the frame-to-frame chain: restart.
+            std::unique_ptr<ot::CameraMotionEstimator> cam_est;
+            if (cfg.camera_motion.enabled)
+                cam_est = std::make_unique<ot::CameraMotionEstimator>(cfg.camera_motion.min_response);
+            int64_t cam_prev_index = -1;
+            auto estimate_camera = [&](const CapturedFrame& f) {
+                ot::CameraShift s;
+                if (!cam_est) return s;
+                if (f.index <= cam_prev_index) cam_est->reset();
+                cam_prev_index = f.index;
+                return cam_est->update(f.img);
+            };
             auto launch_full = [&](CapturedFrame&& f) {
                 Inflight fl;
                 fl.in = std::move(f);
@@ -480,6 +558,7 @@ int main(int argc, char** argv) {
                 std::vector<ot::Detection> dets;
                 bool use_roi = false;
                 std::chrono::steady_clock::time_point t0;
+                ot::CameraShift cam;         // this frame's scene shift (zero when off)
 
                 if (ahead) {
                     // Consume the prefetched full-SAHI frame; top up the pipeline
@@ -494,6 +573,7 @@ int main(int argc, char** argv) {
                         infer_q.pop_for(next, std::chrono::milliseconds(0)) == 1) {
                         ahead = launch_full(std::move(next));
                     }
+                    cam = estimate_camera(in);
                     dets = cur.dets.get();
                 } else {
                     if (!infer_q.pop(in)) break;            // closed + drained
@@ -510,7 +590,15 @@ int main(int argc, char** argv) {
 
                     t0 = std::chrono::steady_clock::now();
                     if (use_roi) {
-                        const cv::Rect roi = ot::predict_roi(last_target, cfg.lock.roi_scale, fps, W, H);
+                        // The crop is predicted from the previous frame's lock
+                        // state: move it with the scene first (predict_roi then
+                        // adds the target's own velocity).
+                        cam = estimate_camera(in);
+                        ot::TargetState pred = last_target;
+                        pred.box.x += cam.px.x;
+                        pred.box.y += cam.px.y;
+                        pred.center_px += cam.px;
+                        const cv::Rect roi = ot::predict_roi(pred, cfg.lock.roi_scale, fps, W, H);
                         std::lock_guard<std::mutex> g(det_mutex);
                         auto local = detector->detect(in.img(roi));
                         dets.reserve(local.size());
@@ -531,6 +619,7 @@ int main(int argc, char** argv) {
                             infer_q.pop_for(next, std::chrono::milliseconds(0)) == 1) {
                             ahead = launch_full(std::move(next));
                         }
+                        cam = estimate_camera(in);
                         dets = cur.dets.get();
                     }
                 }
@@ -540,19 +629,63 @@ int main(int argc, char** argv) {
                 cmds.drain(do_reset, do_click, click);
                 if (do_reset) { lock.reset(); last_target = ot::TargetState{}; ranger.reset(); }
 
-                auto tracks = tracker.update(in.img, dets);
+                auto tracks = tracker.update(in.img, dets, cam.px);
                 const double infer_ms = dur_ms(t0, std::chrono::steady_clock::now());
 
                 if (do_click) {
                     lock.select(click, in.img, tracks);
-                } else if (autolock && lock.state() == ot::LockState::Acquiring && !tracks.empty()) {
+                    if (lock_at_pending) {   // the user took over: the scripted lock is dropped
+                        lock_at_pending = false;
+                        std::fprintf(stderr, "[run] --lock-at: cancelled by a click\n");
+                    }
+                } else if (lock_at_pending && in.index >= lock_at.frame) {
+                    // Scripted lock: a click at the given point on every processed
+                    // frame until a track there binds (or give up).
+                    lock.select(lock_at.px, in.img, tracks);
+                    ++lock_at_tries;
+                    if (lock.state() != ot::LockState::Acquiring) {
+                        lock_at_pending = false;
+                        std::fprintf(stderr, "[run] --lock-at: locked at frame %lld\n",
+                                     static_cast<long long>(in.index));
+                    } else if (lock_at_tries >= kLockAtMaxTries) {
+                        lock_at_pending = false;
+                        std::fprintf(stderr, "[run] --lock-at: no track near %.1f,%.1f within %d frames\n",
+                                     lock_at.px.x, lock_at.px.y, kLockAtMaxTries);
+                    }
+                } else if (autolock && !lock_at_pending && lock.state() == ot::LockState::Acquiring &&
+                           !tracks.empty()) {
                     // Lock the largest track: click at its center so select() binds it.
                     const ot::Track* big = &tracks[0];
                     for (const auto& t : tracks)
                         if (t.box.area() > big->box.area()) big = &t;
                     lock.select(big->box.center(), in.img, tracks);
                 }
-                ot::TargetState target = lock.update(in.img, tracks);
+                ot::TargetState target = lock.update(in.img, tracks, cam.px);
+                // OT_LOCK_DEBUG: every detection and track touching the lock box's
+                // neighbourhood, so a trace shows what the detector and the tracker
+                // each had on the target when the lock coasted.
+                if (lock_trace && target.valid()) {
+                    const ot::BBox& lb = target.box;
+                    const auto near = [&](const ot::BBox& b) {
+                        return b.x < lb.x + 2 * lb.w && b.x + b.w > lb.x - lb.w &&
+                               b.y < lb.y + 2 * lb.h && b.y + b.h > lb.y - lb.h;
+                    };
+                    std::fprintf(stderr, "[near] f=%lld %s %s id=%d lock=%.0f,%.0f,%.0fx%.0f shift=%.1f,%.1f | dets:",
+                                 static_cast<long long>(in.index),
+                                 use_roi ? "roi" : "full",
+                                 target.state == ot::LockState::Locked ? "locked" : "coast",
+                                 target.track_id, lb.x, lb.y, lb.w, lb.h, cam.px.x, cam.px.y);
+                    for (const auto& d : dets)
+                        if (near(d.box))
+                            std::fprintf(stderr, " (c%d %.2f %.0f,%.0f,%.0fx%.0f)", d.class_id, d.score,
+                                         d.box.x, d.box.y, d.box.w, d.box.h);
+                    std::fprintf(stderr, " | tracks:");
+                    for (const auto& t : tracks)
+                        if (near(t.box))
+                            std::fprintf(stderr, " (#%d c%d %.2f %.0f,%.0f,%.0fx%.0f)", t.id, t.class_id,
+                                         t.score, t.box.x, t.box.y, t.box.w, t.box.h);
+                    std::fprintf(stderr, "\n");
+                }
                 last_target = target;        // RAW copy: feeds ROI prediction, stays responsive
                 ++infer_frame;
 
@@ -585,7 +718,16 @@ int main(int argc, char** argv) {
                     target.frame_index = in.index;
                     target.timestamp_s = fps > 0 ? in.index / fps : 0.0;
                     target.center_norm = {target.center_px.x / W, target.center_px.y / H};
-                    sink->write(target);
+                    ot::FrameDiag diag;
+                    diag.path     = use_roi ? "roi" : "full";
+                    diag.infer_ms = infer_ms;
+                    diag.n_dets   = static_cast<int>(dets.size());
+                    diag.cam_shift = cam.px;
+                    diag.cam_resp  = cam.response;
+                    if (target.state == ot::LockState::Locked)
+                        for (const auto& t : tracks)
+                            if (t.id == target.track_id) { diag.det_score = t.score; break; }
+                    sink->write(target, &diag);
                 }
 
                 const auto now = std::chrono::steady_clock::now();
@@ -617,6 +759,7 @@ int main(int argc, char** argv) {
         auto last_show = std::chrono::steady_clock::now();
         auto last_present = std::chrono::steady_clock::now();
         long prof_n = 0;
+        bool record_failed = false;
 
         while (running.load()) {
             CapturedFrame df;
@@ -717,8 +860,6 @@ int main(int argc, char** argv) {
                 const double draw_ms = dur_ms(td0, std::chrono::steady_clock::now());
                 ema_draw = ema_draw == 0.0 ? draw_ms : 0.9 * ema_draw + 0.1 * draw_ms;
 
-                if (recorder) recorder->write(df.img);   // record the W x H main frame only
-
                 // Compose main frame + side panels for display. The panels show
                 // a placeholder when nothing is locked, so the output size stays
                 // constant (no window flicker) and screenshots ('s') capture the
@@ -742,6 +883,18 @@ int main(int argc, char** argv) {
                     }
                     df.img = std::move(canvas);
                 }
+                if (recorder) {
+                    try {
+                        recorder->write(df.img);   // the composite, as displayed
+                    } catch (const std::exception& e) {
+                        // An encoder/disk failure ends the run: everything after it
+                        // would be missing from the recording anyway.
+                        std::fprintf(stderr, "[run] recording failed: %s\n", e.what());
+                        record_failed = true;
+                        running.store(false);
+                        break;
+                    }
+                }
                 shown = std::move(df);
                 have_shown = true;
             }
@@ -757,22 +910,29 @@ int main(int argc, char** argv) {
             // Re-show the last frame on timeout so the window stays live (e.g.
             // while paused) and keys remain responsive.
             const auto ts0 = std::chrono::steady_clock::now();
-            if (have_shown) cv::imshow(kWindow, shown.img);
-            cv::Point2f click;
-            // Ignore clicks that land in a side panel (x >= W).
-            if (selector.poll(click) && click.x < static_cast<float>(W)) cmds.post_click(click);
+            if (!headless) {
+                if (have_shown) cv::imshow(kWindow, shown.img);
+                cv::Point2f click;
+                // Ignore clicks that land in a side panel (x >= W).
+                if (selector->poll(click) && click.x < static_cast<float>(W)) cmds.post_click(click);
+            }
             const double show_ms = dur_ms(ts0, std::chrono::steady_clock::now());
             ema_show = ema_show == 0.0 ? show_ms : 0.9 * ema_show + 0.1 * show_ms;
 
             // Pace: hold this frame until its scheduled slot. waitKey is both the
             // wait and the GUI/key pump (returns early on a keypress). The bounded
             // disp_q buffers decode-time variance so the cadence stays steady.
+            // Headless keeps the same cadence with a plain sleep (no keys).
             int pace_ms = 1;
             if (interval_ms > 0.0) {
                 const double since = dur_ms(last_present, std::chrono::steady_clock::now());
                 if (since < interval_ms) pace_ms = std::max(1, static_cast<int>(std::lround(interval_ms - since)));
             }
-            const int key = cv::waitKey(pace_ms) & 0xFF;
+            int key = -1;
+            if (headless)
+                std::this_thread::sleep_for(std::chrono::milliseconds(pace_ms));
+            else
+                key = cv::waitKey(pace_ms) & 0xFF;
             last_present = std::chrono::steady_clock::now();
 
             if (fresh && profile && ++prof_n % 120 == 0) {
@@ -782,7 +942,12 @@ int main(int argc, char** argv) {
                     cap_ms.load(), ema_ms, last_det_fps, ema_draw, ema_show);
             }
 
-            if (key == 'q' || key == 27) { running.store(false); break; }
+            const bool stop = g_stop_requested.load(std::memory_order_relaxed);
+            if (key == 'q' || key == 27 || stop) {
+                if (stop) std::printf("[run] stop requested, finishing up\n");
+                running.store(false);
+                break;
+            }
             if (key == ' ') paused.store(!paused.load());
             if (key == 'r') cmds.post_reset();
             if (map_panel) {
@@ -804,10 +969,20 @@ int main(int argc, char** argv) {
         capture.join();
         infer.join();
 
-        if (recorder) recorder->release();
-        cv::destroyAllWindows();
+        if (recorder) {
+            try {
+                recorder->close();   // drain + flush + trailer: the file is playable after this
+                const ot::VideoRecorder::Stats rs = recorder->stats();
+                std::printf("[run] recorded %lld frames (write %.1f ms, encode %.1f ms per frame, queue peak %d)\n",
+                            rs.frames, rs.write_ms_mean, rs.encode_ms_mean, rs.queue_peak);
+            } catch (const std::exception& e) {
+                if (!record_failed) std::fprintf(stderr, "[run] recording failed: %s\n", e.what());
+                record_failed = true;
+            }
+        }
+        if (!headless) cv::destroyAllWindows();
         std::printf("[run] stopped\n");
-        return 0;
+        return record_failed ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

@@ -1,5 +1,5 @@
-// YAML -> Config loader. One flat function reads each section (detector /
-// tiling / tracker / lock / reid / input / output / range / map) via get_or, so any
+// YAML -> Config loader. One flat function reads each section (detector / tiling /
+// tracker / lock / camera_motion / reid / input / output / range / map) via get_or, so any
 // missing key falls back to the default already set on the Config struct.
 // Unknown sections and keys are REJECTED (a typo or a key this build does not
 // understand must not load silently and run the defaults). Beyond that only the
@@ -59,15 +59,15 @@ Config load_config(const std::string& yaml_path) {
     // Strict schema: every section and key this loader reads, and nothing else.
     // Keep these lists in sync with the get_or calls below.
     require_known_keys(root, "<top level>",
-                       {"detector", "tiling", "tracker", "lock", "reid", "output", "range", "input",
-                        "map"},
+                       {"detector", "tiling", "tracker", "lock", "camera_motion", "reid", "output",
+                        "range", "input", "map"},
                        yaml_path);
     require_known_keys(root["detector"], "detector",
                        {"family", "model_path", "backend", "device", "precision", "int8_calib",
                         "input_size", "input_u8", "b1_session", "conf", "nms_iou", "class_map"},
                        yaml_path);
-    require_known_keys(root["tiling"], "tiling", {"enabled", "tile", "overlap", "full_frame"},
-                       yaml_path);
+    require_known_keys(root["tiling"], "tiling",
+                       {"enabled", "tile", "overlap", "full_frame", "merge"}, yaml_path);
     require_known_keys(root["tracker"], "tracker",
                        {"type", "track_thresh", "match_thresh", "track_buffer", "min_conf",
                         "iou_threshold", "asso_func", "buffer_ratio", "new_track_thresh",
@@ -78,6 +78,8 @@ Config load_config(const std::string& yaml_path) {
                        {"coast_to_lost", "reacquire_thresh", "smoothing", "verify_thresh",
                         "reacquire_max_frac", "reacquire_margin", "reacquire_thresh_single",
                         "roi_fastpath", "roi_full_interval", "roi_scale"},
+                       yaml_path);
+    require_known_keys(root["camera_motion"], "camera_motion", {"enabled", "min_response"},
                        yaml_path);
     require_known_keys(root["reid"], "reid",
                        {"kind", "model_path", "backend", "device", "precision", "input_w", "input_h"},
@@ -114,6 +116,11 @@ Config load_config(const std::string& yaml_path) {
     cfg.tiling.tile       = get_or<int>(t, "tile", cfg.tiling.tile);
     cfg.tiling.overlap    = get_or<float>(t, "overlap", cfg.tiling.overlap);
     cfg.tiling.full_frame = get_or<bool>(t, "full_frame", cfg.tiling.full_frame);
+    cfg.tiling.merge      = get_or<std::string>(t, "merge", cfg.tiling.merge);
+    if (cfg.tiling.merge != "ios" && cfg.tiling.merge != "seam") {
+        throw std::runtime_error("load_config: tiling.merge must be 'ios' or 'seam', got '" +
+                                 cfg.tiling.merge + "'");
+    }
 
     const YAML::Node tr = root["tracker"];
     cfg.tracker.type             = get_or<std::string>(tr, "type", cfg.tracker.type);
@@ -158,6 +165,10 @@ Config load_config(const std::string& yaml_path) {
     cfg.lock.roi_fastpath     = get_or<bool>(l, "roi_fastpath", cfg.lock.roi_fastpath);
     cfg.lock.roi_full_interval = get_or<int>(l, "roi_full_interval", cfg.lock.roi_full_interval);
     cfg.lock.roi_scale        = get_or<float>(l, "roi_scale", cfg.lock.roi_scale);
+
+    const YAML::Node cm = root["camera_motion"];
+    cfg.camera_motion.enabled      = get_or<bool>(cm, "enabled", cfg.camera_motion.enabled);
+    cfg.camera_motion.min_response = get_or<float>(cm, "min_response", cfg.camera_motion.min_response);
 
     const YAML::Node rd = root["reid"];
     cfg.reid.kind       = get_or<std::string>(rd, "kind", cfg.reid.kind);
