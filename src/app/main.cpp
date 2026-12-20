@@ -313,7 +313,7 @@ int main(int argc, char** argv) {
             if (warm_ms > 20.0) std::printf("[run] reid warm-up: %.0f ms\n", warm_ms);
         }
 
-        ot::MotTracker tracker(cfg.tracker, static_cast<int>(fps), reid, cfg.camera_motion.enabled);
+        ot::MotTracker tracker(cfg.tracker, static_cast<int>(fps), reid);
         // Print the association metric + gate so an A/B run shows what is really
         // active (biou also shows its buffer ratio).
         char asso[64];

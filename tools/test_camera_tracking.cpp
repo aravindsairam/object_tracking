@@ -124,15 +124,31 @@ struct TrackerRun {
     std::vector<FrameLog> frames;
     std::vector<std::vector<int>> visible;           // per object: frames it was detected in
     std::vector<std::map<int, int>> id_at;           // per object: frame -> reported track id
+    std::vector<std::map<int, ot::BBox>> boxes;      // per frame: track id -> reported box
 };
 
-TrackerRun run_tracker(const std::string& type, bool pass_shift) {
+// Optional run settings for the far-offset / dropout / identity tests.
+struct RunOpts {
+    // Prime the tracker with one empty frame carrying this camera shift: with no
+    // track yet it jumps the cumulative offset (and so the stabilised coordinates)
+    // straight to a far value. Unset: no priming frame (the original scenario).
+    bool        prime = false;
+    cv::Point2f start{0, 0};
+    // Objects that go undetected for frames [drop_from, drop_to).
+    std::set<int> drop_objs;
+    int         drop_from = 0, drop_to = 0;
+    // Pass an explicit {0,0} shift instead of omitting the argument.
+    bool        explicit_zero = false;
+};
+
+TrackerRun run_tracker(const std::string& type, bool pass_shift, const RunOpts& opt = {}) {
     const Profile prof = tracker_profile();
     const std::vector<WorldObject> world = make_world();
-    // The control is today's app with the feature off: compensation not enabled.
-    ot::MotTracker tracker(field_tracker_cfg(type), kFps, nullptr, /*camera_motion=*/pass_shift);
+    // The control is today's app with the feature off: no shift passed.
+    ot::MotTracker tracker(field_tracker_cfg(type), kFps, nullptr);
     const cv::Mat img(H, W, CV_8UC3, cv::Scalar::all(0));
     cv::RNG rng(777);
+    if (opt.prime) (void)tracker.update(img, {}, opt.start);
 
     TrackerRun run;
     run.visible.resize(world.size());
@@ -150,6 +166,7 @@ TrackerRun run_tracker(const std::string& type, bool pass_shift) {
             d.box = {o.p0.x + o.v.x * f + offset.x + rng.uniform(-0.5f, 0.5f),
                      o.p0.y + o.v.y * f + offset.y + rng.uniform(-0.5f, 0.5f), 12.0f, 12.0f};
             if (d.box.x < 0 || d.box.y < 0 || d.box.x + d.box.w > W || d.box.y + d.box.h > H) continue;
+            if (f >= opt.drop_from && f < opt.drop_to && opt.drop_objs.count(static_cast<int>(i))) continue;
             d.score = 0.6f;
             d.class_id = 3;
             dets.push_back(d);
@@ -160,9 +177,14 @@ TrackerRun run_tracker(const std::string& type, bool pass_shift) {
         const cv::Point2f est = f == 0 ? cv::Point2f(0, 0)
                                        : shift + cv::Point2f(rng.uniform(-0.2f, 0.2f), rng.uniform(-0.2f, 0.2f));
         const std::vector<ot::Track> tracks =
-            pass_shift ? tracker.update(img, dets, est) : tracker.update(img, dets);
+            pass_shift          ? tracker.update(img, dets, est)
+            : opt.explicit_zero ? tracker.update(img, dets, cv::Point2f(0, 0))
+                                : tracker.update(img, dets);
 
         FrameLog log;
+        std::map<int, ot::BBox> boxes;
+        for (const ot::Track& t : tracks) boxes[t.id] = t.box;
+        run.boxes.push_back(std::move(boxes));
         for (const ot::Track& t : tracks) {
             int obj = -1;
             for (size_t j = 0; j < dets.size(); ++j) {
@@ -222,58 +244,218 @@ void test_tracker_control_reproduces() {
     check(broken * 2 >= objects, "control: at least half of them lose or change id (bug reproduced)");
 }
 
-void test_tracker_with_shift(const std::string& type) {
-    std::printf("test: %s WITH the camera shift keeps one id per object through a %.0f px pan\n",
-                type.c_str(), tracker_profile().total());
-    const TrackerRun run = run_tracker(type, /*pass_shift=*/true);
+// Identity / box-quality summary of one run.
+struct Judgement {
+    int unmatched = 0;      // returned boxes matching no fed detection within 2 px
+    float max_dev = 0;      // largest corner offset of a matched box from its detection
+    int objects = 0, broken = 0, late = 0, shared = 0, moving_ok = 0;
+};
 
-    int unmatched = 0;
-    float max_dev = 0;
+Judgement judge(const TrackerRun& run, bool verbose) {
+    Judgement j;
     for (const auto& fl : run.frames) {
-        unmatched += fl.unmatched_tracks;
-        max_dev = std::max(max_dev, fl.max_dev);
+        j.unmatched += fl.unmatched_tracks;
+        j.max_dev = std::max(j.max_dev, fl.max_dev);
     }
-    std::printf("    returned boxes not matching a fed detection within 2 px: %d; largest offset %.3f px\n",
-                unmatched, max_dev);
-    check(unmatched == 0, "every returned box is in image coordinates (matches its detection within 2 px)");
-    // OC-SORT reports a matched track at its detection (last observation), as it
-    // does in image coordinates — also where the stabilised coordinates would be
-    // negative (its "no observation" sentinel is a negative box).
-    if (type == "ocsort")
-        check(max_dev < 0.1f, "ocsort reports each track at its detection (< 0.1 px), as without compensation");
-
-    int objects = 0, broken = 0, late = 0, moving_ok = 0;
     std::map<int, std::set<int>> objs_of_id;
     for (size_t i = 0; i < run.visible.size(); ++i) {
         const auto& v = run.visible[i];
         if (v.size() < 10) continue;                 // clipped corner pass, too short to judge
-        ++objects;
+        ++j.objects;
         const int first = v.front(), last = v.back();
-        if (last - first + 1 != static_cast<int>(v.size())) { ++broken; continue; }   // not contiguous
+        if (last - first + 1 != static_cast<int>(v.size())) { ++j.broken; continue; }   // not contiguous
         const auto& ids = run.id_at[i];
-        if (ids.empty()) { ++broken; continue; }
+        if (ids.empty()) { ++j.broken; continue; }
         const int confirmed = ids.begin()->first;
-        if (confirmed > first + 3) ++late;
+        if (confirmed > first + 3) ++j.late;
         int n_ids = 0;
         const bool ok = held(run, i, confirmed, last, &n_ids);
         if (!ok) {
-            ++broken;
-            if (broken <= 5)
+            ++j.broken;
+            if (verbose && j.broken <= 5)
                 std::printf("    object %zu: visible %d..%d confirmed %d, %d ids, %zu/%d frames reported\n",
                             i, first, last, confirmed, n_ids, ids.size(), last - confirmed + 1);
         }
-        if (ok && i + 2 >= run.visible.size()) ++moving_ok;
+        if (ok && i + 2 >= run.visible.size()) ++j.moving_ok;
         for (const auto& [f, id] : ids) objs_of_id[id].insert(static_cast<int>(i));
     }
-    int shared = 0;
-    for (const auto& [id, objs] : objs_of_id) shared += objs.size() > 1 ? 1 : 0;
+    for (const auto& [id, objs] : objs_of_id) j.shared += objs.size() > 1 ? 1 : 0;
+    return j;
+}
+
+void test_tracker_with_shift(const std::string& type) {
+    std::printf("test: %s WITH the camera shift keeps one id per object through a %.0f px pan\n",
+                type.c_str(), tracker_profile().total());
+    const TrackerRun run = run_tracker(type, /*pass_shift=*/true);
+    const Judgement j = judge(run, /*verbose=*/true);
+
+    std::printf("    returned boxes not matching a fed detection within 2 px: %d; largest offset %.3f px\n",
+                j.unmatched, j.max_dev);
+    check(j.unmatched == 0, "every returned box is in image coordinates (matches its detection within 2 px)");
+    // OC-SORT reports a matched track at its detection (last observation), as it
+    // does in image coordinates — also where the stabilised coordinates are
+    // negative (its "no observation" placeholder is a negative box).
+    if (type == "ocsort")
+        check(j.max_dev < 0.1f, "ocsort reports each track at its detection (< 0.1 px), as without compensation");
+
     std::printf("    %d objects judged; %d broken; %d confirmed late; %d ids shared by objects\n",
-                objects, broken, late, shared);
-    check(objects >= 80, "scenario covers >= 80 objects entering/leaving during the pan");
-    check(broken == 0, "every object keeps exactly one id, reported every frame from confirmation until it leaves");
-    check(late == 0, "every object is confirmed within 3 frames of appearing");
-    check(shared == 0, "no track id is shared by two objects");
-    check(moving_ok == 2, "both independently moving objects are held");
+                j.objects, j.broken, j.late, j.shared);
+    check(j.objects >= 80, "scenario covers >= 80 objects entering/leaving during the pan");
+    check(j.broken == 0, "every object keeps exactly one id, reported every frame from confirmation until it leaves");
+    check(j.late == 0, "every object is confirmed within 3 frames of appearing");
+    check(j.shared == 0, "no track id is shared by two objects");
+    check(j.moving_ok == 2, "both independently moving objects are held");
+}
+
+// Compares two runs frame by frame. Track ids come from a process-wide counter
+// in motcpp, so two runs can only agree up to a constant id offset; returns
+// false if the id sets differ beyond that. *max_diff: largest box coordinate
+// difference between the same track in the two runs.
+bool same_tracks(const TrackerRun& a, const TrackerRun& b, float* max_diff) {
+    *max_diff = 0;
+    if (a.boxes.size() != b.boxes.size()) return false;
+    bool have_delta = false;
+    int delta = 0;
+    for (size_t f = 0; f < a.boxes.size(); ++f) {
+        if (a.boxes[f].size() != b.boxes[f].size()) return false;
+        auto ib = b.boxes[f].begin();
+        for (const auto& [id, ba] : a.boxes[f]) {
+            const ot::BBox& bb = ib->second;
+            if (!have_delta) { delta = ib->first - id; have_delta = true; }
+            if (ib->first - id != delta) return false;
+            *max_diff = std::max({*max_diff, std::abs(ba.x - bb.x), std::abs(ba.y - bb.y),
+                                  std::abs(ba.x + ba.w - bb.x - bb.w), std::abs(ba.y + ba.h - bb.y - bb.h)});
+            ++ib;
+        }
+    }
+    return true;
+}
+
+// Stabilised coordinates far from 0, both signs: a positive offset makes them
+// strongly negative (where OC-SORT's sign-based placeholder test used to mistake
+// real boxes for "no observation"), a large one costs float32 precision.
+void test_far_offsets(const std::string& type) {
+    std::printf("test: %s at far cumulative offsets (stabilised coordinates far from 0, both signs)\n",
+                type.c_str());
+    struct Case { cv::Point2f start; float tol; };
+    const Case cases[] = {{{0, 0}, 0.1f},
+                          {{300000, 300000}, 0.25f},
+                          {{-300000, -300000}, 0.25f},
+                          {{1000000, -1000000}, 0.5f}};
+    TrackerRun ref;
+    for (const Case& c : cases) {
+        RunOpts o;
+        o.prime = true;
+        o.start = c.start;
+        const TrackerRun run = run_tracker(type, /*pass_shift=*/true, o);
+        const Judgement j = judge(run, /*verbose=*/true);
+        const bool is_ref = c.start.x == 0 && c.start.y == 0;
+        if (is_ref) ref = run;
+        float diff = 0;
+        const bool same = is_ref || same_tracks(ref, run, &diff);
+        std::printf("    start (%+.0f, %+.0f): %d objects, %d broken, %d late, %d shared, %d unmatched; "
+                    "largest box-to-detection %.4f px; vs offset 0: %s, largest box difference %.4f px\n",
+                    c.start.x, c.start.y, j.objects, j.broken, j.late, j.shared, j.unmatched, j.max_dev,
+                    same ? "same tracks" : "DIFFERENT tracks", diff);
+        char what[200];
+        std::snprintf(what, sizeof what, "start (%+.0f, %+.0f): 0 broken ids, 0 late confirmations, 0 shared ids",
+                      c.start.x, c.start.y);
+        check(j.objects >= 80 && j.broken == 0 && j.late == 0 && j.shared == 0 && j.unmatched == 0, what);
+        if (type == "ocsort") {
+            std::snprintf(what, sizeof what, "start (%+.0f, %+.0f): each track reported at its detection (< %.2f px)",
+                          c.start.x, c.start.y, c.tol);
+            check(j.max_dev < c.tol, what);
+        } else if (!is_ref) {
+            // ByteTrack reports its Kalman state, not the detection (~0.4 px off
+            // even at offset 0), so its precision is judged against the offset-0 run.
+            std::snprintf(what, sizeof what,
+                          "start (%+.0f, %+.0f): same tracks as at offset 0, boxes within %.2f px of them",
+                          c.start.x, c.start.y, c.tol);
+            check(same && diff < c.tol, what);
+        }
+    }
+}
+
+// Objects undetected for 10 frames in the middle of the 8 px/frame hold, with
+// stabilised coordinates strongly negative: each must resume its own id.
+void test_dropout_far() {
+    std::printf("test: ocsort objects missed for 10 frames during the 8 px/frame hold resume their id "
+                "(stabilised coordinates negative)\n");
+    constexpr int kHoldBegin = kMoveBegin + 18;          // 8 px/frame from here for 40 frames
+    constexpr int kFrom = kHoldBegin + 12, kTo = kFrom + 10;
+    RunOpts o;
+    o.prime = true;
+    o.start = {300000, 300000};
+    // Pick objects detected throughout [kFrom - 5, kTo + 10] in an undisturbed run.
+    const TrackerRun base = run_tracker("ocsort", /*pass_shift=*/true, o);
+    for (size_t i = 0; i < base.visible.size() && o.drop_objs.size() < 8; ++i) {
+        const auto& v = base.visible[i];
+        if (!v.empty() && v.front() <= kFrom - 5 && v.back() >= kTo + 10 &&
+            v.back() - v.front() + 1 == static_cast<int>(v.size()))
+            o.drop_objs.insert(static_cast<int>(i));
+    }
+    // Include the two independently moving objects if they qualify.
+    for (size_t i = base.visible.size() - 2; i < base.visible.size(); ++i) {
+        const auto& v = base.visible[i];
+        if (!v.empty() && v.front() <= kFrom - 5 && v.back() >= kTo + 10) o.drop_objs.insert(static_cast<int>(i));
+    }
+    o.drop_from = kFrom;
+    o.drop_to = kTo;
+    const TrackerRun run = run_tracker("ocsort", /*pass_shift=*/true, o);
+
+    int resumed = 0, first_back_max = 0;
+    std::set<int> ids_before;
+    for (int obj : o.drop_objs) {
+        const auto& ids = run.id_at[static_cast<size_t>(obj)];
+        const auto before = ids.find(kFrom - 1);
+        const auto after = ids.lower_bound(kTo);
+        if (before == ids.end() || after == ids.end()) {
+            std::printf("    object %d: %s\n", obj, before == ids.end() ? "not reported before the gap"
+                                                                         : "never reported after the gap");
+            continue;
+        }
+        ids_before.insert(before->second);
+        const int back = after->first - kTo;            // frames after the first re-detection
+        first_back_max = std::max(first_back_max, back);
+        bool held_after = true;                         // same id every frame for 10 frames after
+        for (int f = after->first; f < after->first + 10; ++f) {
+            auto it = ids.find(f);
+            if (it == ids.end() || it->second != before->second) held_after = false;
+        }
+        if (after->second == before->second && back <= 1 && held_after) ++resumed;
+        else
+            std::printf("    object %d: id %d before, id %d %d frame(s) after re-detection, held after: %s\n",
+                        obj, before->second, after->second, back, held_after ? "yes" : "no");
+    }
+    const Judgement j = judge(run, /*verbose=*/false);
+    std::printf("    %zu objects dropped (incl. moving: %s); %d resumed their id; reported again at most %d frame(s) "
+                "after the first re-detection; largest box-to-detection %.4f px; %d unmatched boxes\n",
+                o.drop_objs.size(),
+                o.drop_objs.count(static_cast<int>(base.visible.size() - 1)) ? "yes" : "no", resumed,
+                first_back_max, j.max_dev, j.unmatched);
+    check(o.drop_objs.size() >= 5, "scenario drops >= 5 objects");
+    // min_hits = 2: a track back from a gap is reported from its 2nd matched frame.
+    check(resumed == static_cast<int>(o.drop_objs.size()),
+          "each resumes its own id when reported again (<= 1 frame after re-detection; ocsort min_hits = 2) "
+          "and holds it, within 2 px of its detection");
+    check(j.unmatched == 0 && j.max_dev < 0.25f, "every returned box within 0.25 px of its detection");
+}
+
+// Compensation off is unchanged: omitting the shift and passing an explicit
+// {0,0} every frame give identical tracks.
+void test_zero_shift_identity(const std::string& type) {
+    std::printf("test: %s with no shift and with an explicit zero shift gives identical tracks\n", type.c_str());
+    const TrackerRun a = run_tracker(type, /*pass_shift=*/false);
+    RunOpts o;
+    o.explicit_zero = true;
+    const TrackerRun b = run_tracker(type, /*pass_shift=*/false, o);
+    float diff = 0;
+    const bool same = same_tracks(a, b, &diff);
+    size_t n = 0;
+    for (const auto& m : a.boxes) n += m.size();
+    std::printf("    %zu track boxes compared: %s, largest difference %g px\n", n,
+                same ? "same ids (up to the global id counter)" : "DIFFERENT ids", diff);
+    check(n > 0 && same && diff == 0.0f, "ids and boxes exactly equal on every frame");
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +532,11 @@ int main() {
     test_tracker_control_reproduces();
     test_tracker_with_shift("ocsort");
     test_tracker_with_shift("bytetrack");
+    test_far_offsets("ocsort");
+    test_far_offsets("bytetrack");
+    test_dropout_far();
+    test_zero_shift_identity("ocsort");
+    test_zero_shift_identity("bytetrack");
     test_lock();
     std::printf("%s (%d failure%s)\n", failures == 0 ? "ALL PASS" : "FAILED", failures,
                 failures == 1 ? "" : "s");

@@ -60,10 +60,20 @@ endif()
 # patches/motcpp-local-fixes.patch (base: upstream b35c189). Without them the
 # giou/diou/ciou association paths read out of bounds and biou does not exist,
 # so refuse to configure against an unpatched tree.
+# A tree with an older version of the patch builds but lacks OC-SORT's placeholder
+# fix (real boxes at negative stabilised coordinates taken for "no observation").
 file(STRINGS "${CMAKE_SOURCE_DIR}/third_party/motcpp/include/motcpp/tracker.hpp"
      _motcpp_patched REGEX "set_buffer_ratio")
 if(NOT _motcpp_patched)
   message(FATAL_ERROR "third_party/motcpp is missing patches/motcpp-local-fixes.patch. Apply it:\n"
+                      "  git -C third_party/motcpp apply ../../patches/motcpp-local-fixes.patch")
+endif()
+file(STRINGS "${CMAKE_SOURCE_DIR}/third_party/motcpp/src/trackers/ocsort.cpp"
+     _motcpp_patch_current REGEX "is_placeholder_obs")
+if(NOT _motcpp_patch_current)
+  message(FATAL_ERROR "third_party/motcpp has an older version of patches/motcpp-local-fixes.patch. "
+                      "Re-apply the current one:\n"
+                      "  git -C third_party/motcpp checkout -- .\n"
                       "  git -C third_party/motcpp apply ../../patches/motcpp-local-fixes.patch")
 endif()
 # Build only the library: no tests/examples/tools/install, ONNX off until M5.
