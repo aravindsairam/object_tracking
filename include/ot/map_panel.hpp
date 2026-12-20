@@ -27,16 +27,29 @@ double nice_scale_m(double max_m);
 // Horizontal field of view [deg] of a 35mm-equivalent focal length.
 double hfov_deg(double equiv_focal_mm);
 
+// Colour (BGR) of path palette slot `index` (taken modulo the 10 slots). Any two
+// slots can be told apart, also with red-green colour blindness.
+cv::Scalar path_color(int index);
+
 // Map side panel: a north-up street map with the drone on it and, while a
-// target is locked, the target's estimated position and the trail it has left.
+// target is locked, the target's estimated position and the path it has left.
 //
 //   nothing locked            drone marker + its own track + camera view wedge
-//   locked, position known    + target marker, target trail, drone->target line
+//   locked, position known    + target marker, target path, drone->target line
 //   locked, no camera heading   a ring around the drone at the estimated ground
 //                               distance ("somewhere on this circle")
 //
-// The view follows the action: it frames drone + target + trail and zooms out
-// when they no longer fit. It zooms back in only when they would fit with room
+// Paths are kept: every object that has been locked leaves its path on the map
+// after the lock ends, each in its own colour, and a legend names them by class
+// and object id (the tracker id on the video box). An object is known by that
+// id, so locking the same id again continues its path - after a break, since
+// nobody knows where it went in between. At most 10 paths are kept; an 11th
+// drops the one locked longest ago. clear_paths() or a video restart forgets
+// them all.
+//
+// The view follows the action: it frames drone + target + the locked object's
+// path and zooms out when they no longer fit. Paths of earlier targets never
+// move the view. It zooms back in only when they would fit with room
 // to spare, and never just because a lock ended, so locking and releasing
 // targets does not make the map jump between zoom levels.
 //
@@ -47,7 +60,7 @@ double hfov_deg(double equiv_focal_mm);
 // Tiles come from a TileCache, which never blocks: a tile that is not loaded
 // yet is drawn from coarser or finer tiles already in memory until it arrives.
 //
-// Owns its trails, so call render() once per displayed frame. Everything here
+// Owns its trails and paths, so call render() once per displayed frame. Everything here
 // (including on_mouse) belongs to the display thread.
 class MapPanel {
 public:
@@ -56,7 +69,8 @@ public:
     // tele:   telemetry of the DISPLAYED frame (drone GPS / heading), or null.
     // target: latest lock result; `locked` as in the main loop (true through
     //         Locked / Coasting / Lost, false once reset).
-    // label:  short name for the target (its class), shown next to the marker.
+    // label:  the target's class name; with its object id it names the target
+    //         on the map and in the legend.
     cv::Mat render(const TeleFrame* tele, const TargetState& target, bool locked,
                    int64_t frame_index, const std::string& label);
 
@@ -75,18 +89,44 @@ public:
 
     bool   following() const { return !manual_center_ && !manual_zoom_; }
     int    zoom() const { return zoom_; }
-    size_t target_trail_size() const { return target_trail_.size(); }
     size_t drone_trail_size() const { return drone_trail_.size(); }
+
+    // The kept paths, in the order they were first locked (the legend's rows).
+    // An index past the end reads as an empty path.
+    void        clear_paths();                    // forget them all
+    size_t      path_count() const { return paths_.size(); }
+    size_t      path_points(size_t i) const;      // over all its segments
+    size_t      path_segments(size_t i) const { return i < paths_.size() ? paths_[i].segs.size() : 0; }
+    int         path_id(size_t i) const { return i < paths_.size() ? paths_[i].id : -1; }
+    std::string path_label(size_t i) const;       // legend text, e.g. "car #17"
+    int         path_color_index(size_t i) const { return i < paths_.size() ? paths_[i].color : -1; }
+    int         active_path() const { return active_; }   // the locked object's, or -1
 
 private:
     struct LL {
         double lat = 0, lon = 0;
     };
+    // What one object has left on the map, over every lock it has had.
+    struct Path {
+        std::vector<int> ids;                   // every tracker id the object has had
+        int              id = -1;               // the one it has now (shown in the legend)
+        std::string      label;                 // its class
+        int              color = 0;             // palette slot
+        std::vector<std::vector<LL>> segs;      // one per lock: no line across the gaps
+        int              seg_lock = -1;         // lock_id the last segment belongs to
+        bool             boxed = false;
+        LL               lo, hi;                // bounding box of all its points
+        int64_t          last_used = 0;         // when it was last locked (use_seq_)
+    };
     void update_state(const TeleFrame* tele, const TargetState& target, bool locked,
-                      int64_t frame_index);
+                      int64_t frame_index, const std::string& name);
+    void bind_path(const TargetState& target, const std::string& name);
+    void add_fix(const TargetState& target, const std::string& name);
+    void release_target();
     void update_view(const TargetState& target, bool locked);
     cv::Mat draw();
     void draw_tiles(cv::Mat& panel, double ox, double oy);
+    void draw_legend(cv::Mat& panel, const cv::Scalar& state_color) const;
     void zoom_at(int steps, int x, int y);
 
     MapCfg    cfg_;
@@ -101,10 +141,14 @@ private:
     // target
     bool            have_target_ = false;
     LL              target_;                 // smoothed
-    std::vector<LL> target_trail_;
     int             trail_lock_id_ = -1;
     int64_t         last_target_frame_ = -1;
-    LL              tmin_, tmax_;            // trail bounding box
+
+    // kept paths
+    std::vector<Path> paths_;                // creation order
+    int               active_ = -1;          // paths_ index of the locked object's path
+    std::vector<int>  lock_ids_;             // tracker ids seen during the current lock
+    int64_t           use_seq_ = 0;
 
     // view
     int     zoom_ = -1;

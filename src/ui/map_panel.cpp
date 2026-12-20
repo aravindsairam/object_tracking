@@ -1,5 +1,6 @@
-// Map side panel: drone position, camera view wedge, and the locked target's
-// estimated position + trail on a north-up tile map. See map_panel.hpp.
+// Map side panel: drone position, camera view wedge, the locked target's
+// estimated position, and the paths of every target locked so far (with a
+// legend) on a north-up tile map. See map_panel.hpp.
 #include "ot/map_panel.hpp"
 
 #include "ot/geodesy.hpp"
@@ -21,11 +22,31 @@ const cv::Scalar kBlack(0, 0, 0);
 const cv::Scalar kWhite(255, 255, 255);
 const cv::Scalar kDrone(235, 110, 20);        // blue (BGR)
 const cv::Scalar kWedge(255, 190, 110);
-const cv::Scalar kTrail(205, 0, 205);         // magenta: reads on light and dark maps
+// Target path colours (BGR). Chosen as a set: every pair is at least 15 apart
+// in OKLab (x100), and at least 8 apart as seen with protanopia / deuteranopia.
+// None is near the drone's blue. All sit on a dark casing, so they read on
+// light and dark maps alike. The first few slots are the most distinct.
+const cv::Scalar kPathColors[] = {
+    {205, 0, 205},      // magenta
+    {221, 255, 17},     // aqua
+    {51, 221, 255},     // yellow
+    {0, 34, 204},       // red
+    {0, 204, 136},      // lime
+    {255, 136, 238},    // orchid
+    {136, 136, 238},    // salmon
+    {0, 136, 170},      // ochre
+    {68, 119, 0},       // dark green
+    {136, 17, 255},     // pink
+};
+const int kPathColorCount = static_cast<int>(sizeof(kPathColors) / sizeof(kPathColors[0]));
 
 constexpr double kTrailStepM      = 0.5;      // new target-trail point per this much travel
 constexpr double kDroneStepM      = 1.0;
 constexpr size_t kMaxTrailPoints  = 4000;
+constexpr size_t kMaxPaths        = 10;       // kept target paths (one palette slot each)
+static_assert(kMaxPaths == sizeof(kPathColors) / sizeof(kPathColors[0]),
+              "one colour per kept path");
+constexpr size_t kMaxPathPoints   = 2000;     // per path, over all its segments
 constexpr double kTargetSmoothing = 0.25;     // EMA weight of a new target fix
 constexpr double kCenterSmoothing = 0.15;
 constexpr double kFitFill         = 0.60;     // zoom out when the content outgrows this
@@ -64,16 +85,47 @@ void label(cv::Mat& img, const std::string& text, cv::Point org, const cv::Scala
     cv::putText(img, text, org, cv::FONT_HERSHEY_SIMPLEX, scale, color, 1, cv::LINE_AA);
 }
 
-// A polyline with a dark casing under it.
+// A polyline with a dark casing under it. A trail that covers a single pixel
+// (the object has not moved, or the map is zoomed far out) is drawn as a dot.
+// The cost follows what is on screen, not the trail's length: points closer
+// than 2 px are skipped, and so are the stretches outside the image.
 template <typename P, typename ToPx>
 void draw_trail(cv::Mat& img, const std::vector<P>& pts, const ToPx& to_px,
                 const cv::Scalar& color, int thickness) {
-    if (pts.size() < 2) return;
+    if (pts.empty()) return;
     std::vector<cv::Point> px;
     px.reserve(pts.size());
-    for (const P& p : pts) px.push_back(to_px(p));
-    cv::polylines(img, px, false, kBlack, thickness + 2, cv::LINE_AA);
-    cv::polylines(img, px, false, color, thickness, cv::LINE_AA);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const cv::Point q = to_px(pts[i]);
+        if (px.empty() || i + 1 == pts.size() ||          // the ends are always kept
+            std::max(std::abs(q.x - px.back().x), std::abs(q.y - px.back().y)) >= 2)
+            px.push_back(q);
+    }
+    const int m = thickness + 4;                          // room for the casing
+    const auto on_screen = [&](const cv::Point& a, const cv::Point& b) {
+        return std::max(a.x, b.x) >= -m && std::min(a.x, b.x) < img.cols + m &&
+               std::max(a.y, b.y) >= -m && std::min(a.y, b.y) < img.rows + m;
+    };
+    if (px.size() == 1 || (px.size() == 2 && px[0] == px[1])) {
+        if (!on_screen(px[0], px[0])) return;
+        cv::circle(img, px[0], thickness + 2, kBlack, cv::FILLED, cv::LINE_AA);
+        cv::circle(img, px[0], thickness + 1, color, cv::FILLED, cv::LINE_AA);
+        return;
+    }
+    std::vector<std::vector<cv::Point>> runs;             // the stretches on screen
+    bool open = false;
+    for (size_t i = 1; i < px.size(); ++i) {
+        if (!on_screen(px[i - 1], px[i])) {
+            open = false;
+            continue;
+        }
+        if (!open) runs.push_back({px[i - 1]});
+        open = true;
+        runs.back().push_back(px[i]);
+    }
+    if (runs.empty()) return;
+    cv::polylines(img, runs, false, kBlack, thickness + 2, cv::LINE_AA);
+    cv::polylines(img, runs, false, color, thickness, cv::LINE_AA);
 }
 
 template <typename P>
@@ -85,6 +137,22 @@ void append_trail(std::vector<P>& trail, const P& p, double step_m) {
         for (size_t i = 0; i < trail.size(); i += 2) trail[w++] = trail[i];
         trail.resize(w);
     }
+}
+
+// Halve a trail: keep every other point, and always its last one.
+template <typename P>
+void thin_trail(std::vector<P>& trail) {
+    if (trail.size() < 3) return;
+    const P last = trail.back();
+    const bool last_dropped = trail.size() % 2 == 0;
+    size_t w = 0;
+    for (size_t i = 0; i < trail.size(); i += 2) trail[w++] = trail[i];
+    trail.resize(w);
+    if (last_dropped) trail.push_back(last);
+}
+
+bool contains(const std::vector<int>& v, int x) {
+    return std::find(v.begin(), v.end(), x) != v.end();
 }
 
 double to_compass(double deg) {
@@ -108,6 +176,10 @@ bool wheel_up_is_negative() {
     return false;
 }
 }  // namespace
+
+cv::Scalar path_color(int index) {
+    return kPathColors[((index % kPathColorCount) + kPathColorCount) % kPathColorCount];
+}
 
 int fit_zoom(double lat_min, double lat_max, double lon_min, double lon_max,
              int panel_w, int panel_h, double fill, int min_zoom, int max_zoom) {
@@ -216,19 +288,45 @@ void MapPanel::follow() {
     dirty_ = true;
 }
 
+void MapPanel::clear_paths() {
+    paths_.clear();
+    active_ = -1;
+    dirty_ = true;
+}
+
+size_t MapPanel::path_points(size_t i) const {
+    size_t n = 0;
+    if (i < paths_.size())
+        for (const auto& seg : paths_[i].segs) n += seg.size();
+    return n;
+}
+
+std::string MapPanel::path_label(size_t i) const {
+    if (i >= paths_.size()) return {};
+    const Path& p = paths_[i];
+    return p.id >= 0 ? p.label + " #" + std::to_string(p.id) : p.label;
+}
+
 bool MapPanel::needs_redraw() const {
     return have_last_ && (dirty_ || easing_ || tiles_.loaded() != seen_loaded_);
 }
 
 cv::Mat MapPanel::redraw() { return have_last_ ? draw() : cv::Mat(); }
 
+void MapPanel::release_target() {
+    active_ = -1;
+    have_target_ = false;
+    last_target_frame_ = -1;
+    lock_ids_.clear();
+}
+
 void MapPanel::update_state(const TeleFrame* tele, const TargetState& target, bool locked,
-                            int64_t frame_index) {
+                            int64_t frame_index, const std::string& name) {
     // The video jumped backwards (loop restart / seek): the old trails belong
     // to a different pass over the clip.
     if (frame_index < last_frame_) {
         drone_trail_.clear();
-        target_trail_.clear();
+        clear_paths();
         have_target_ = false;
         last_target_frame_ = -1;
     }
@@ -240,19 +338,17 @@ void MapPanel::update_state(const TeleFrame* tele, const TargetState& target, bo
         append_trail(drone_trail_, drone_, kDroneStepM);
     }
 
-    if (!locked) {                       // reset: nothing to show for the target
-        target_trail_.clear();
-        have_target_ = false;
+    if (!locked) {                       // reset: the marker goes, the paths stay
+        release_target();
         trail_lock_id_ = -1;
-        last_target_frame_ = -1;
         return;
     }
-    if (target.lock_id != trail_lock_id_) {   // a different target: start a new trail
-        target_trail_.clear();
-        have_target_ = false;
+    if (target.lock_id != trail_lock_id_) {   // a new lock: bind_path() finds its path
+        release_target();
         trail_lock_id_ = target.lock_id;
-        last_target_frame_ = -1;
     }
+    bind_path(target, name);
+
     // One fix per inference result: the display re-reads the same latched
     // result on several frames and must not smooth it in more than once.
     if (!target.valid() || !target.has_geo || target.frame_index == last_target_frame_) return;
@@ -266,13 +362,77 @@ void MapPanel::update_state(const TeleFrame* tele, const TargetState& target, bo
         target_.lat += kTargetSmoothing * (fix.lat - target_.lat);
         target_.lon += kTargetSmoothing * (fix.lon - target_.lon);
     }
-    if (target_trail_.empty()) {
-        tmin_ = tmax_ = target_;
-    } else {
-        tmin_ = {std::min(tmin_.lat, target_.lat), std::min(tmin_.lon, target_.lon)};
-        tmax_ = {std::max(tmax_.lat, target_.lat), std::max(tmax_.lon, target_.lon)};
+    add_fix(target, name);
+}
+
+// Decides which kept path the current lock feeds. An object is known by its
+// tracker id, so a lock on an id that already has a path continues that path.
+void MapPanel::bind_path(const TargetState& target, const std::string& name) {
+    // The id changes when the tracker loses the object and the lock finds it
+    // again, so one lock can go through several.
+    if (target.track_id >= 0 && !contains(lock_ids_, target.track_id))
+        lock_ids_.push_back(target.track_id);
+
+    if (active_ < 0) {
+        for (auto id = lock_ids_.rbegin(); id != lock_ids_.rend() && active_ < 0; ++id)
+            for (size_t i = 0; i < paths_.size(); ++i)
+                if (contains(paths_[i].ids, *id)) {
+                    active_ = static_cast<int>(i);
+                    paths_[i].last_used = ++use_seq_;
+                    break;
+                }
     }
-    append_trail(target_trail_, target_, kTrailStepM);
+    if (active_ < 0) return;             // no path yet: add_fix() starts one
+
+    Path& p = paths_[active_];
+    for (const int id : lock_ids_) {
+        if (contains(p.ids, id)) continue;
+        // An id belongs to one path: the locked one takes it.
+        for (Path& other : paths_)
+            other.ids.erase(std::remove(other.ids.begin(), other.ids.end(), id), other.ids.end());
+        p.ids.push_back(id);
+    }
+    if (target.track_id >= 0) p.id = target.track_id;
+    if (!name.empty()) p.label = name;
+}
+
+// Adds the smoothed target position to the locked object's path.
+void MapPanel::add_fix(const TargetState& target, const std::string& name) {
+    if (active_ < 0) {                   // the first position of an object with no path
+        if (paths_.size() >= kMaxPaths) {    // make room: drop the one locked longest ago
+            const auto oldest = std::min_element(
+                paths_.begin(), paths_.end(),
+                [](const Path& a, const Path& b) { return a.last_used < b.last_used; });
+            paths_.erase(oldest);
+        }
+        Path p;
+        p.ids = lock_ids_;
+        p.id = target.track_id;
+        p.label = name;
+        p.last_used = ++use_seq_;
+        for (p.color = 0; p.color < static_cast<int>(kMaxPaths) - 1; ++p.color)   // first free slot
+            if (std::none_of(paths_.begin(), paths_.end(),
+                             [&](const Path& o) { return o.color == p.color; }))
+                break;
+        paths_.push_back(std::move(p));
+        active_ = static_cast<int>(paths_.size()) - 1;
+    }
+
+    Path& p = paths_[active_];
+    if (p.segs.empty() || p.seg_lock != trail_lock_id_) {   // back after a gap: no line across it
+        p.segs.emplace_back();
+        p.seg_lock = trail_lock_id_;
+    }
+    if (!p.boxed) {
+        p.lo = p.hi = target_;
+        p.boxed = true;
+    } else {
+        p.lo = {std::min(p.lo.lat, target_.lat), std::min(p.lo.lon, target_.lon)};
+        p.hi = {std::max(p.hi.lat, target_.lat), std::max(p.hi.lon, target_.lon)};
+    }
+    append_trail(p.segs.back(), target_, kTrailStepM);
+    if (path_points(active_) > kMaxPathPoints)
+        for (auto& seg : p.segs) thin_trail(seg);
 }
 
 void MapPanel::update_view(const TargetState& target, bool locked) {
@@ -286,9 +446,11 @@ void MapPanel::update_view(const TargetState& target, bool locked) {
     };
     if (have_target_) {
         extend(target_);
-        if (!target_trail_.empty()) {
-            extend(tmin_);
-            extend(tmax_);
+        // The locked object's own path. Paths of earlier targets are left out
+        // on purpose: they would widen the view with every lock.
+        if (active_ >= 0 && paths_[active_].boxed) {
+            extend(paths_[active_].lo);
+            extend(paths_[active_].hi);
         }
     } else if (locked && target.valid() && target.range_ground_m > 0.0f) {
         // No position, only a distance: make room for the ring around the drone.
@@ -334,6 +496,52 @@ void MapPanel::update_view(const TargetState& target, bool locked) {
         center_.lat += kCenterSmoothing * (mid.lat - center_.lat);
         center_.lon += kCenterSmoothing * (mid.lon - center_.lon);
         easing_ = dist_m(center_, mid) / meters_per_px(mid.lat, zoom_) > 0.5;
+    }
+}
+
+// Legend: one row per kept path, a colour swatch and the object's name. The
+// locked object's row is brighter and carries a dot in the lock-state colour.
+// When the panel is too short for every row, the newest ones are shown.
+void MapPanel::draw_legend(cv::Mat& panel, const cv::Scalar& state_color) const {
+    constexpr int    kRow = 18, kPad = 6, kSwatchW = 18, kSwatchH = 4, kDotR = 4;
+    constexpr double kScale = 0.42;
+    const int bottom = h_ - 88;          // clear of the scale bar and the tile notice
+    const int top    = 100;              // clear of the header lines
+    const int rows = std::min(static_cast<int>(paths_.size()), (bottom - top - kPad) / kRow);
+    if (rows <= 0) return;
+    const size_t first = paths_.size() - static_cast<size_t>(rows);
+
+    std::vector<std::string> names;
+    std::vector<int> widths;
+    int text_w = 0;
+    for (size_t i = first; i < paths_.size(); ++i) {
+        int base = 0;
+        names.push_back(path_label(i));
+        widths.push_back(cv::getTextSize(names.back(), cv::FONT_HERSHEY_SIMPLEX, kScale, 1, &base).width);
+        text_w = std::max(text_w, widths.back());
+    }
+
+    const cv::Rect box = cv::Rect(8, bottom - rows * kRow - kPad,
+                                  kPad + kSwatchW + kPad + text_w + kPad + 2 * kDotR + kPad,
+                                  rows * kRow + kPad) & cv::Rect(0, 0, w_, h_);
+    if (box.area() <= 0) return;
+    cv::Mat roi = panel(box);
+    roi.convertTo(roi, -1, 0.28);
+
+    for (int r = 0; r < rows; ++r) {
+        const size_t i = first + static_cast<size_t>(r);
+        const bool is_locked = static_cast<int>(i) == active_;
+        const int cy = box.y + kPad / 2 + r * kRow + kRow / 2;
+        const cv::Rect swatch(box.x + kPad, cy - kSwatchH / 2, kSwatchW, kSwatchH);
+        cv::rectangle(panel, cv::Rect(swatch.x - 1, swatch.y - 1, swatch.width + 2, swatch.height + 2),
+                      kBlack, cv::FILLED);
+        cv::rectangle(panel, swatch, path_color(paths_[i].color), cv::FILLED);
+        const int tx = swatch.x + kSwatchW + kPad;
+        cv::putText(panel, names[r], {tx, cy + 4}, cv::FONT_HERSHEY_SIMPLEX, kScale,
+                    is_locked ? kWhite : cv::Scalar(200, 200, 200), 1, cv::LINE_AA);
+        if (is_locked)
+            cv::circle(panel, {tx + widths[r] + kPad + kDotR, cy}, kDotR, state_color, cv::FILLED,
+                       cv::LINE_AA);
     }
 }
 
@@ -405,7 +613,7 @@ void MapPanel::draw_tiles(cv::Mat& panel, double ox, double oy) {
 
 cv::Mat MapPanel::render(const TeleFrame* tele, const TargetState& target, bool locked,
                          int64_t frame_index, const std::string& name) {
-    update_state(tele, target, locked, frame_index);
+    update_state(tele, target, locked, frame_index, name);
     last_has_tele_ = tele != nullptr;
     if (tele) last_tele_ = *tele;
     last_target_ = target;
@@ -419,7 +627,6 @@ cv::Mat MapPanel::draw() {
     const TeleFrame* tele = last_has_tele_ ? &last_tele_ : nullptr;
     const TargetState& target = last_target_;
     const bool locked = last_locked_;
-    const std::string& name = last_label_;
     dirty_ = false;
     seen_loaded_ = tiles_.loaded();
 
@@ -486,14 +693,29 @@ cv::Mat MapPanel::draw() {
     // ---- drone track -----------------------------------------------------------
     draw_trail(panel, drone_trail_, to_px, kDrone, 1);
 
-    // ---- target ------------------------------------------------------------------
-    char buf[128];
-    std::string target_line;
+    // ---- target paths: earlier targets first, the locked one bolder and on top ----
+    // (Not thinner than 2 px: a 1 px line is mostly casing and loses its colour.)
+    const auto draw_path = [&](const Path& p, int thickness) {
+        for (const auto& seg : p.segs) draw_trail(panel, seg, to_px, path_color(p.color), thickness);
+    };
+    for (size_t i = 0; i < paths_.size(); ++i)
+        if (static_cast<int>(i) != active_) draw_path(paths_[i], 2);
     if (have_target_) {
         const cv::Point tp = to_px(target_);
         cv::line(panel, dp, tp, kBlack, 3, cv::LINE_AA);
         cv::line(panel, dp, tp, tcol, 1, cv::LINE_AA);
-        draw_trail(panel, target_trail_, to_px, kTrail, 2);
+    }
+    if (active_ >= 0) draw_path(paths_[active_], 3);
+
+    // ---- target ------------------------------------------------------------------
+    // Named as in the legend: its class and the object id shown on the video box.
+    std::string name = last_label_;
+    if (active_ >= 0) name = path_label(active_);
+    else if (locked && target.track_id >= 0) name += " #" + std::to_string(target.track_id);
+    char buf[128];
+    std::string target_line;
+    if (have_target_) {
+        const cv::Point tp = to_px(target_);
         cv::circle(panel, tp, 8, kBlack, cv::FILLED, cv::LINE_AA);
         cv::circle(panel, tp, 6, tcol, cv::FILLED, cv::LINE_AA);
         cv::circle(panel, tp, 2, kWhite, cv::FILLED, cv::LINE_AA);
@@ -546,6 +768,8 @@ cv::Mat MapPanel::draw() {
     if (!following())
         label(panel, "double-click: follow again", {10, target_line.empty() ? 68 : 90},
               {0, 220, 255}, 0.42);
+
+    draw_legend(panel, tcol);
 
     const cv::Point na(w_ - 22, 50);
     cv::arrowedLine(panel, na, {na.x, na.y - 30}, kBlack, 4, cv::LINE_AA, 0, 0.35);

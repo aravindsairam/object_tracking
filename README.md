@@ -29,6 +29,7 @@ C++ on the GPU.
 - **Honest status:** `LOCKED`, `COASTING` or `LOST`.
 - **Small, distant targets** are found by scanning the frame in tiles.
 - **Distance and map position** of the target, from drone telemetry.
+- **Path history:** every target you lock leaves its path on the map, named in a legend.
 - **Swappable models:** RF-DETR, YOLO, WALDO or UniDrone, picked in a YAML file.
 
 ## Quick start
@@ -74,19 +75,20 @@ found, add `-DTENSORRT_LIB_DIR=/path/to/tensorrt_libs` to `cmake`.
 |---|---|
 | Click | Lock a target |
 | `r` · `space` · `s` · `q` | Reset · pause · screenshot · quit |
-| On the map: drag · scroll or `+` `-` · double-click or `f` | Pan · zoom · follow again |
+| On the map: drag · scroll or `+` `-` · double-click or `f` · `c` | Pan · zoom · follow again · clear paths |
 
 | Option | What it does |
 |---|---|
 | `--zoom` | Magnified side panel of the target |
-| `--map` | Map side panel with the drone and the target |
+| `--map` | Map side panel with the drone, the target and the paths of earlier targets |
 | `--record FILE` | Save the annotated video |
 | `--height N` | Working resolution (lower = faster) |
 | `--telemetry FILE` | Drone telemetry file (default: found next to the video) |
 | `--gimbal-pitch DEG` | Fixed camera pitch (0 = level, -90 = straight down) |
 | `--heading-offset DEG` | Correct the camera heading by hand |
 
-Run with no arguments for the full list.
+`--zoom` and `--map` can be used together: the panels sit side by side, right of
+the video. Run with no arguments for the full list.
 
 ## Configuration
 
@@ -134,9 +136,14 @@ Run with `--map`.
 | You see | When |
 |---|---|
 | Drone, its track, camera view wedge | Always (needs GPS) |
-| Target marker and trail | A target is locked |
+| Target marker and its path | A target is locked |
+| Paths of earlier targets, and a legend naming every path | After the first lock, until `c` |
 | Ring around the drone | Locked, but camera direction unknown |
 
+- Each locked object gets its own colour. The legend names it by class and ID,
+  the number on its box in the video.
+- Lock the same ID again and its path continues, with a gap for the time in between.
+- The newest 10 paths are kept. They never move the view: zoom out or pan to find one.
 - The position is an estimate: drone GPS + distance + camera direction.
 - Camera direction is read from the video file's own metadata. If the camera is
   panned sideways for the whole clip, set `--heading-offset DEG`.

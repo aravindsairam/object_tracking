@@ -8,6 +8,8 @@
 // With a video file it also reads that file's embedded metadata track and
 // prints what it found. Environment switches for eyeballing the panel:
 //   OT_TEST_MAP_PNG=out.png     save the offline panel render
+//   OT_TEST_PATHS_PNG=out.png   save the panel with a re-locked path, an earlier
+//                               target's path and the legend
 //   OT_TEST_MAP_ONLINE=out.png  render a fixed public landmark WITH tile
 //                               downloads (uses the network) and save it
 #include "ot/geodesy.hpp"
@@ -20,6 +22,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -120,11 +123,13 @@ Bytes make_packet(int body_yaw_tenths, int gb_pitch_tenths, int gb_roll_tenths,
     return pkt;
 }
 
-ot::TargetState target_at(float u, float v, int class_id = 2, int lock_id = 1) {
+ot::TargetState target_at(float u, float v, int class_id = 2, int lock_id = 1,
+                          int track_id = 17) {
     ot::TargetState t;
     t.state = ot::LockState::Locked;
     t.class_id = class_id;
     t.lock_id = lock_id;
+    t.track_id = track_id;
     t.box = {u - 20.0f, v - 16.0f, 40.0f, 16.0f};
     return t;
 }
@@ -424,7 +429,7 @@ int main(int argc, char** argv) {
         d.heading = -71.0;
         d.has_heading = true;
         img = panel.render(&d, none, false, 1, "");
-        check("drone only -> default zoom", panel.zoom() == mc.default_zoom && panel.target_trail_size() == 0);
+        check("drone only -> default zoom", panel.zoom() == mc.default_zoom && panel.path_count() == 0);
 
         // A locked target 150 m out, driving east 1 m per inference frame.
         int64_t frame = 2;
@@ -441,9 +446,11 @@ int main(int argc, char** argv) {
             img = panel.render(&d, t, true, frame, "car");
             img = panel.render(&d, t, true, frame, "car");   // same latched result twice
         }
-        check("trail grows as the target moves", panel.target_trail_size() > 100,
-              fmt("%.0f points", static_cast<double>(panel.target_trail_size())));
-        check("trail is not double-counted for a repeated result", panel.target_trail_size() < 260);
+        check("trail grows as the target moves",
+              panel.path_count() == 1 && panel.path_points(0) > 100,
+              fmt("%.0f points", static_cast<double>(panel.path_count() ? panel.path_points(0) : 0)));
+        check("trail is not double-counted for a repeated result",
+              panel.path_count() == 1 && panel.path_points(0) < 260);
         check("view zooms to frame drone + target", panel.zoom() >= 16 && panel.zoom() <= 18,
               fmt("zoom %.0f", panel.zoom()));
         if (const char* out = std::getenv("OT_TEST_MAP_PNG")) {
@@ -451,27 +458,29 @@ int main(int argc, char** argv) {
             std::printf("  saved %s\n", out);
         }
 
-        ot::TargetState other = target_at(960, 540, 2, /*lock_id=*/2);
+        ot::TargetState other = target_at(960, 540, 2, /*lock_id=*/2, /*track_id=*/23);
         other.frame_index = frame;
         other.has_geo = true;
         ot::destination(d.lat, d.lon, 20.0, 80.0, other.target_lat, other.target_lon);
         panel.render(&d, other, true, frame++, "car");
-        check("a new lock starts a new trail", panel.target_trail_size() == 1);
+        check("a different object starts a second path",
+              panel.path_count() == 2 && panel.path_points(1) == 1 && panel.active_path() == 1);
 
         // Distance but no heading: no position, the panel shows a ring instead.
         ot::TeleFrame nh = d;
         nh.has_heading = false;
-        ot::TargetState ring = target_at(960, 540, 2, 3);
+        ot::TargetState ring = target_at(960, 540, 2, 3, 31);
         ring.frame_index = frame;
         ring.range_ground_m = 300.0f;
         img = panel.render(&nh, ring, true, frame++, "car");
-        check("no heading -> no trail, view makes room for the ring",
-              panel.target_trail_size() == 0 && panel.zoom() <= 16, fmt("zoom %.0f", panel.zoom()));
+        check("no heading -> no path, view makes room for the ring",
+              panel.path_count() == 2 && panel.active_path() == -1 && panel.zoom() <= 16,
+              fmt("zoom %.0f", panel.zoom()));
 
         const int zoom_locked = panel.zoom();
         panel.render(&d, none, false, frame++, "");
-        check("reset clears the trail but keeps the zoom (no jump at unlock)",
-              panel.target_trail_size() == 0 && panel.zoom() == zoom_locked,
+        check("reset keeps the paths and the zoom (no jump at unlock)",
+              panel.path_count() == 2 && panel.active_path() == -1 && panel.zoom() == zoom_locked,
               fmt("zoom %.0f", panel.zoom()));
 
         // Manual view. Events as highgui sends them (GTK convention is detected
@@ -535,7 +544,207 @@ int main(int argc, char** argv) {
         panel.render(&moved, none, false, frame++, "");
         check("drone track grows when the drone moves", panel.drone_trail_size() == before + 1);
         panel.render(&moved, none, false, 0, "");
-        check("video restart clears the tracks", panel.drone_trail_size() == 1);
+        check("video restart clears the tracks",
+              panel.drone_trail_size() == 1 && panel.path_count() == 0);
+    }
+
+    std::printf("== map panel (kept paths) ==\n");
+    {
+        ot::MapCfg mc;
+        mc.offline = true;
+        mc.cache_dir = temp_dir("ot_test_tiles_paths");
+        ot::MapPanel panel(mc, 480, 720);
+        ot::TeleFrame d = tele(52.150959, 21.094030, 64.0, 70.0);
+        d.heading = -71.0;
+        d.has_heading = true;
+        int64_t frame = 0;
+        cv::Mat img;
+        // `n` results for one object: it starts `range_m` out on `bearing_deg`
+        // and moves 1 m east per inference frame.
+        const auto feed = [&](ot::MapPanel& p, int lock_id, int track_id, const char* name,
+                              double bearing_deg, double range_m, int n) {
+            for (int i = 0; i < n; ++i, ++frame) {
+                ot::TargetState t = target_at(960, 540, 2, lock_id, track_id);
+                t.frame_index = frame;
+                t.has_geo = true;
+                t.range_ground_m = static_cast<float>(range_m);
+                double lat, lon;
+                ot::destination(d.lat, d.lon, bearing_deg, range_m, lat, lon);
+                ot::destination(lat, lon, 90.0, 1.0 * i, t.target_lat, t.target_lon);
+                img = p.render(&d, t, true, frame, name);
+            }
+        };
+        const auto unlock = [&](ot::MapPanel& p) {
+            img = p.render(&d, ot::TargetState{}, false, frame++, "");
+        };
+        const auto distinct_colors = [](const ot::MapPanel& p) {
+            std::vector<int> seen;
+            for (size_t i = 0; i < p.path_count(); ++i) {
+                const int c = p.path_color_index(i);
+                if (c < 0 || c > 9 || std::find(seen.begin(), seen.end(), c) != seen.end())
+                    return false;
+                seen.push_back(c);
+            }
+            return true;
+        };
+
+        // Exact-colour pixels inside `r`: the legend's swatches and its "locked"
+        // dot are flat fills, so they can be counted.
+        const auto count = [](const cv::Mat& m, cv::Rect r, const cv::Scalar& c) {
+            int n = 0;
+            r &= cv::Rect(0, 0, m.cols, m.rows);
+            for (int y = r.y; y < r.y + r.height; ++y)
+                for (int x = r.x; x < r.x + r.width; ++x) {
+                    const cv::Vec3b& px = m.at<cv::Vec3b>(y, x);
+                    if (px[0] == c[0] && px[1] == c[1] && px[2] == c[2]) ++n;
+                }
+            return n;
+        };
+        const auto mean_y = [](const cv::Mat& m, cv::Rect r, const cv::Scalar& c) {
+            double sy = 0;
+            int n = 0;
+            for (int y = r.y; y < r.y + r.height; ++y)
+                for (int x = r.x; x < r.x + r.width; ++x) {
+                    const cv::Vec3b& px = m.at<cv::Vec3b>(y, x);
+                    if (px[0] == c[0] && px[1] == c[1] && px[2] == c[2]) { sy += y; ++n; }
+                }
+            return n ? sy / n : -1.0;
+        };
+        const cv::Rect legend_area(0, 440, 200, 200);    // bottom-left, above the scale bar
+        const cv::Rect map_area(0, 0, 480, 440);         // everything above the legend
+        const cv::Scalar locked_green(0, 200, 0);
+
+        bool palette_ok = ot::path_color(0) == cv::Scalar(205, 0, 205);
+        for (int i = 0; i < 10; ++i) {
+            const cv::Scalar c = ot::path_color(i);
+            if (cv::norm(c - cv::Scalar(235, 110, 20)) < 80.0) palette_ok = false;   // the drone's blue
+            for (int j = i + 1; j < 10; ++j)
+                if (c == ot::path_color(j)) palette_ok = false;
+        }
+        check("palette: ten distinct colours, magenta first, none near the drone's blue", palette_ok);
+
+        img = panel.render(&d, ot::TargetState{}, false, frame++, "");
+        check("no legend and no path colour without a path",
+              count(img, cv::Rect(0, 0, 480, 720), ot::path_color(0)) == 0);
+
+        feed(panel, 1, 17, "car", -71, 150, 30);
+        check("the first object gets a path",
+              panel.path_count() == 1 && panel.path_label(0) == "car #17" &&
+              panel.active_path() == 0 && panel.path_segments(0) == 1);
+        check("the locked object's path is drawn in its colour",
+              count(img, map_area, ot::path_color(0)) > 30,
+              fmt("%.0f px", count(img, map_area, ot::path_color(0))));
+        const size_t car_points = panel.path_count() ? panel.path_points(0) : 0;
+        unlock(panel);
+        check("the path stays after unlock",
+              panel.path_count() == 1 && panel.active_path() == -1 &&
+              panel.path_points(0) == car_points && car_points > 20);
+        check("the legend stays after unlock, with no row marked as locked",
+              count(img, legend_area, ot::path_color(0)) > 20 &&
+              count(img, legend_area, locked_green) == 0);
+        feed(panel, 2, 23, "person", 20, 80, 30);
+        check("a second object gets its own path and colour",
+              panel.path_count() == 2 && panel.path_label(1) == "person #23" &&
+              panel.active_path() == 1 &&
+              panel.path_color_index(0) != panel.path_color_index(1));
+        check("the legend shows a swatch per path, first locked on top",
+              count(img, legend_area, ot::path_color(0)) > 20 &&
+              count(img, legend_area, ot::path_color(1)) > 20 &&
+              mean_y(img, legend_area, ot::path_color(0)) + 10 < mean_y(img, legend_area, ot::path_color(1)));
+        check("the legend marks the locked row",
+              count(img, legend_area, locked_green) > 5 &&
+              std::fabs(mean_y(img, legend_area, locked_green) -
+                        mean_y(img, legend_area, ot::path_color(1))) < 6.0);
+        feed(panel, 3, 17, "car", -60, 150, 10);
+        check("re-locking the same id continues its path in a new segment",
+              panel.path_count() == 2 && panel.active_path() == 0 &&
+              panel.path_segments(0) == 2 && panel.path_points(0) > car_points);
+        check("an earlier target's path is still drawn, in its own colour",
+              count(img, map_area, ot::path_color(1)) > 10,
+              fmt("%.0f px", count(img, map_area, ot::path_color(1))));
+        if (const char* out = std::getenv("OT_TEST_PATHS_PNG")) {
+            cv::imwrite(out, img);
+            std::printf("  saved %s\n", out);
+        }
+        feed(panel, 3, 42, "car", -60, 160, 5);          // same lock: the tracker renumbered it
+        check("an id change inside one lock stays one path, shown under the new id",
+              panel.path_count() == 2 && panel.path_label(0) == "car #42" &&
+              panel.path_segments(0) == 2);
+        unlock(panel);
+        feed(panel, 4, 17, "car", -60, 150, 2);
+        unlock(panel);
+        feed(panel, 5, 42, "car", -60, 150, 2);
+        check("both numbers continue that path",
+              panel.path_count() == 2 && panel.active_path() == 0 && panel.path_segments(0) == 4);
+        feed(panel, 5, 42, "truck", -60, 150, 2);
+        check("the legend follows the latest class", panel.path_label(0) == "truck #42");
+        feed(panel, 5, 23, "truck", -60, 150, 2);        // the locked path picks up the person's id
+        check("the locked path takes an id another path had, which stays on the map",
+              panel.path_count() == 2 && panel.active_path() == 0 && panel.path_id(0) == 23 &&
+              panel.path_label(1) == "person #23");
+        unlock(panel);
+        feed(panel, 6, 23, "truck", -60, 150, 2);
+        check("that id now continues the path that took it",
+              panel.path_count() == 2 && panel.active_path() == 0);
+        unlock(panel);
+        feed(panel, 7, -1, "car", 100, 60, 2);
+        check("no object id -> a path named by its class only",
+              panel.path_count() == 3 && panel.path_label(2) == "car");
+
+        // A far old path (600 m out) must not widen the view of a near lock.
+        unlock(panel);
+        feed(panel, 8, 50, "car", 0, 600, 5);
+        unlock(panel);
+        panel.zoom_by(-1);
+        panel.follow();                                  // fit again from scratch
+        feed(panel, 9, 51, "car", 0, 20, 5);
+        check("old paths do not pull the zoom out", panel.path_count() == 5 && panel.zoom() >= 18,
+              fmt("zoom %.0f", panel.zoom()));
+
+        panel.clear_paths();
+        check("clear forgets every path and asks for a redraw",
+              panel.path_count() == 0 && panel.active_path() == -1 && panel.needs_redraw());
+        feed(panel, 9, 51, "car", 0, 20, 1);
+        check("a locked object starts a fresh path after clear",
+              panel.path_count() == 1 && panel.path_segments(0) == 1 &&
+              panel.path_points(0) == 1 && panel.active_path() == 0);
+        feed(panel, 9, 51, "car", 0, 20, 3);
+        panel.render(&d, target_at(960, 540, 2, 9, 51), true, 0, "car");   // video restart, still locked
+        check("a video restart clears the kept paths", panel.path_count() == 0);
+
+        ot::MapPanel caps(mc, 480, 720);
+        for (int k = 0; k < 12; ++k) {
+            feed(caps, k + 1, 100 + k, "car", 30.0 * k, 100, 1);
+            unlock(caps);
+        }
+        check("at most 10 paths, the oldest dropped",
+              caps.path_count() == 10 && caps.path_id(0) == 102);
+        check("ten paths, ten colours", distinct_colors(caps));
+        feed(caps, 20, 102, "car", 60, 100, 1);          // 102 is now the most recently locked
+        unlock(caps);
+        feed(caps, 21, 112, "car", 130, 100, 1);
+        check("the path locked longest ago is dropped",
+              caps.path_count() == 10 && caps.path_id(0) == 102 && caps.path_id(1) == 104);
+        check("colours stay distinct after a drop", distinct_colors(caps));
+        unlock(caps);
+        feed(caps, 22, 200, "car", 0, 150, 2500);
+        // Ten rows do not fit a short panel: it must still draw, inside its bounds.
+        ot::MapPanel small(mc, 200, 120);
+        for (int k = 0; k < 10; ++k) {
+            feed(small, 30 + k, 300 + k, "car", 30.0 * k, 100, 1);
+            unlock(small);
+        }
+        check("a short panel still renders with ten paths",
+              small.path_count() == 10 && img.cols == 200 && img.rows == 120);
+        ot::MapPanel medium(mc, 300, 300);
+        for (int k = 0; k < 10; ++k) feed(medium, 50 + k, 400 + k, "car", 10.0 * k, 100, 1);   // all north-east
+        check("a panel with room for some rows shows the newest ones",
+              count(img, cv::Rect(0, 100, 150, 120), ot::path_color(9)) > 20 &&
+              count(img, cv::Rect(0, 0, 300, 96), ot::path_color(9)) == 0);
+
+        const size_t long_points = caps.path_count() ? caps.path_points(caps.path_count() - 1) : 0;
+        check("a long path is capped", long_points <= 2000 && long_points > 500,
+              fmt("%.0f points", static_cast<double>(long_points)));
     }
 
     if (const char* out = std::getenv("OT_TEST_MAP_ONLINE")) {
